@@ -7,60 +7,149 @@ import android.util.Log;
 import android.view.KeyEvent;
 import android.widget.Toast;
 
+import androidx.preference.PreferenceManager;
+
+import com.winlator.cmod.box64.Box64Preset;
 import com.winlator.cmod.container.Container;
 import com.winlator.cmod.container.Shortcut;
+import com.winlator.cmod.contents.ContentProfile;
+import com.winlator.cmod.contents.ContentsManager;
+import com.winlator.cmod.core.ProtonPackageManager;
+import com.winlator.cmod.core.WineInfo;
 import com.winlator.cmod.fexcore.FEXCorePreset;
 import com.winlator.cmod.widget.FrameRating;
 import com.winlator.cmod.widget.TouchpadView;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
+import java.io.FileWriter;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
+/**
+ * AutoTuner — автоматический подбор настроек Winlator под конкретную игру.
+ *
+ * Отличия от предыдущей версии:
+ *  1) Пространство поиска описано осями (fexcore/box64, screenSize, Proton, DXVK, env),
+ *     а не тремя захардкоженными профилями.
+ *  2) Всегда снимается baseline (текущие настройки пользователя) и он участвует в сравнении.
+ *  3) Метрика: средний FPS + худшее окно (прокси 1% low) + разброс, а не только среднее.
+ *  4) Есть таймауты на запуск и на появление рендера — больше нет вечного ожидания.
+ *  5) Любой сбой дисквалифицирует кандидата и сессия продолжается, а не зависает.
+ *  6) Результаты пишутся в JSON и накапливаются между запусками.
+ *  7) Есть откат к baseline: если выигрыш меньше шума — настройки не меняются.
+ *
+ * Всё, что относится к интеграции (рестарт, клавиши, оверлей), осталось в
+ * XServerDisplayActivity и FrameRating — этот класс только принимает решения.
+ */
 public class AutoTuner {
     private static final String TAG = "AutoTuner";
-    private static final String COORD_FILE_PATH = "/sdcard/Download/autotuner_coordinates.txt";
 
-    // --- все тайминги теста в одном месте (менять только здесь) ---
-    private static final long WARMUP_MS = 20000;      // прогрев после появления живого рендера
-    private static final long MACRO_TO_ESC_MS = 5000; // от тапа макроса до Esc
-    private static final long WORLD_LOAD_MS = 30000;  // ожидание загрузки мира после Esc
-    private static final long WALK_MS = 5000;         // короткая ходьба вперёд по мосту
-    private static final long ROTATE_MS = 20000;      // поворот обзора (в 3 раза дольше — почти круг)
-    private static final int JUMP_COUNT = 5;
-    private static final long JUMP_INTERVAL_MS = 3000;
-    private static final long MEASURE_MS = 15000;     // замер FPS
-    private static final long SAMPLE_INTERVAL_MS = 1000;
+    /** Каталог состояния: макросы, сценарии, результаты. */
+    public static final String STATE_DIR = "/sdcard/Download/autotuner";
+    /** Старый общий макрос — используется, если для игры нет своего. */
+    private static final String LEGACY_MACRO = "/sdcard/Download/autotuner_coordinates.txt";
 
-    private static class SessionState {
+    // --- бюджеты времени (значения по умолчанию, перекрываются сценарием) ---
+    private static final long DEFAULT_WARMUP_MS      = 20000;
+    private static final long DEFAULT_MACRO_TO_ESC   = 5000;
+    private static final long DEFAULT_WORLD_LOAD_MS  = 30000;
+    private static final long DEFAULT_WALK_MS        = 5000;
+    private static final long DEFAULT_ROTATE_MS      = 20000;
+    private static final int  DEFAULT_JUMP_COUNT     = 5;
+    private static final long DEFAULT_JUMP_INTERVAL  = 3000;
+    private static final long DEFAULT_MEASURE_MS     = 15000;
+    private static final long SAMPLE_INTERVAL_MS     = 500;
+    /** Как часто обновлять прогресс фазы в статус-строке. */
+    private static final long PHASE_TICK_MS         = 500;
+
+    // --- жёсткие предохранители: без них сессия может висеть вечно ---
+    private static final long LAUNCH_TIMEOUT_MS  = 240000;  // от restart до появления окна игры
+    private static final long RENDER_TIMEOUT_MS  = 150000;  // от окна до живого рендера (FPS > 10)
+    /** Весь сеанс: ~10 прогонов по 3-4 мин плюс запас. 60 минут не хватало. */
+    private static final long SESSION_TIMEOUT_MS = 5400000;
+    /** Сколько Proton вообще пускать в перебор: иначе сессия не влезет в бюджет. */
+    private static final int  MAX_PROTON_CANDIDATES = 3;
+
+    /** Минимальный выигрыш по среднему FPS, чтобы признать улучшение настоящим. */
+    private static final float MIN_GAIN_PCT = 6f;
+    /** Допустимая просадка худшего окна при выигрыше по среднему. */
+    private static final float MAX_WORST_DROP_PCT = 12f;
+
+    private static final int LIVE_FPS_STREAK_REQUIRED = 3;
+    private static final float LIVE_FPS_THRESHOLD = 10f;
+
+    // =====================================================================
+    //  Состояние сессии
+    // =====================================================================
+
+    public enum Phase { IDLE, LAUNCHING, AWAIT_RENDER, WARMUP, SCENARIO, MEASURE, DONE }
+
+    /** Результат одного прогона. */
+    public static class RunResult {
+        public final String candidateId;
+        public final String label;
+        public final Map<String, String> values;
+        public float avgFps;
+        public float worstFps;
+        public float stdev;
+        public int samples;
+        public long loadMs;
+        public boolean failed;
+        public String failReason;
+        public boolean baseline;
+
+        RunResult(String candidateId, String label, Map<String, String> values) {
+            this.candidateId = candidateId;
+            this.label = label;
+            this.values = values;
+        }
+
+        public boolean valid() { return !failed && samples > 0; }
+    }
+
+    /** Кандидат = конкретный набор значений осей. */
+    static class Candidate {
+        final String id;
+        final String label;
+        final Map<String, String> values;
+
+        Candidate(String id, String label, Map<String, String> values) {
+            this.id = id;
+            this.label = label;
+            this.values = values;
+        }
+    }
+
+    static class SessionState {
         static boolean isRunning = false;
-        static List<TunerProfile> candidates = new ArrayList<>();
-        static List<Result> results = new ArrayList<>();
-        static int currentIndex = 0;
+        static Phase phase = Phase.IDLE;
+        static List<Candidate> plan = new ArrayList<>();
+        static List<RunResult> results = new ArrayList<>();
+        static int index = 0;
+        /** Значения осей на момент старта — для отката. */
+        static Map<String, String> baselineValues = new LinkedHashMap<>();
+        static String baselineCandidateId = "baseline";
+        static long sessionStartMs = 0;
+        static String gameKey = "unknown";
+
+        /** Экземпляр, который сейчас управляет сессией. Меняется после каждого recreate(). */
+        static AutoTuner active = null;
     }
 
     public static boolean isRunning() { return SessionState.isRunning; }
 
-    private static class TunerProfile {
-        final String name;
-        final String fexPreset;
-        final String screenSize;
-
-        TunerProfile(String name, String fexPreset, String screenSize) {
-            this.name = name;
-            this.fexPreset = fexPreset;
-            this.screenSize = screenSize;
-        }
-    }
-
-    public static class Result {
-        String profileName;
-        float averageFps;
-        public Result(String name, float fps) { this.profileName = name; this.averageFps = fps; }
-    }
+    // =====================================================================
+    //  Зависимости
+    // =====================================================================
 
     private final Context context;
     private final Context appContext;
@@ -68,332 +157,1240 @@ public class AutoTuner {
     private final Shortcut shortcut;
     private final FrameRating frameRating;
     private final TouchpadView touchpadView;
+    private final ContentsManager contentsManager;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
-    private float sumFps = 0;
-    private int fpsCount = 0;
-    private long measureStartTime = 0;
-    private int liveFpsStreak = 0;
+    // текущий прогон (static — переживает recreate() Activity, см. комментарий ниже)
+    private static float sumFps;
+    private static int fpsCount;
+    private static float worstFps;
+    private static float sumSqFps;
+    private static long measureStart;
+    private static int liveStreak;
+    private static long launchStartMs;
+    private static long renderWaitStartMs;
+    private static boolean runStarted;
+
+    // сценарий
+    private static Scenario scenario;
 
     public AutoTuner(Context context, Container container, Shortcut shortcut,
                      FrameRating frameRating, TouchpadView touchpadView) {
+        this(context, container, shortcut, frameRating, touchpadView, null);
+    }
+
+    public AutoTuner(Context context, Container container, Shortcut shortcut,
+                     FrameRating frameRating, TouchpadView touchpadView,
+                     ContentsManager contentsManager) {
         this.context = context;
         this.appContext = context.getApplicationContext();
         this.container = container;
         this.shortcut = shortcut;
         this.frameRating = frameRating;
         this.touchpadView = touchpadView;
+        this.contentsManager = contentsManager != null
+                ? contentsManager
+                : new ContentsManager(this.appContext);
+
+        // Новый экземпляр становится владельцем сессии (после recreate() их два).
+        SessionState.active = this;
+
+        if (SessionState.isRunning) {
+            // Мы очутились здесь после restartForAutoTuner() -> recreate().
+            // Восстанавливаем то, что не переживает пересоздание Activity.
+            if (scenario == null) scenario = Scenario.load(SessionState.gameKey);
+            handler.postDelayed(this::resumeAfterRecreate, 3000);
+        }
     }
+
+    /**
+     * Возврат в сессию после recreate(): окно игры могло появиться раньше, чем
+     * Activity успела создать AutoTuner и вызвать onWinStarted(). Поэтому сами
+     * проверяем, жив ли рендер, и если да — продолжаем с той же фазы.
+     */
+    private void resumeAfterRecreate() {
+        if (!SessionState.isRunning || SessionState.active != this) return;
+        if (scenario == null) scenario = Scenario.load(SessionState.gameKey);
+
+        if (runStarted && SessionState.phase != Phase.LAUNCHING) {
+            // Прогон уже шёл: таймауты потеряны вместе со старым Handler — ставим заново
+            // с поправкой на уже потраченное время.
+            long now = System.currentTimeMillis();
+            long spentRender = renderWaitStartMs > 0 ? now - renderWaitStartMs : 0;
+            long leftRender = RENDER_TIMEOUT_MS - spentRender;
+            if (leftRender > 0) handler.postDelayed(this::onRenderTimeout, leftRender);
+
+            if (measureStart > 0) {
+                // Мы были в замере — просто продолжаем тикать.
+                SessionState.phase = Phase.MEASURE;
+                tickMeasurement();
+            } else {
+                handler.postDelayed(this::pollForLiveRendering, 1000);
+            }
+            Log.d(TAG, "Resumed session at phase " + SessionState.phase);
+            return;
+        }
+
+        // Прогон формально не начат: либо окно не успело появиться, либо onWinStarted потерялся.
+        long spentLaunch = launchStartMs > 0 ? System.currentTimeMillis() - launchStartMs : 0;
+        if (spentLaunch > LAUNCH_TIMEOUT_MS) {
+            onLaunchTimeout();
+            return;
+        }
+        long leftLaunch = LAUNCH_TIMEOUT_MS - spentLaunch;
+        if (leftLaunch > 0 && launchStartMs > 0) {
+            handler.postDelayed(this::onLaunchTimeout, leftLaunch);
+        }
+        // Если HUD уже отдаёт живой FPS — считаем, что окно есть, и стартуем опрос сами.
+        // Но не раньше, чем пройдёт пара секунд: сразу после recreate() в FrameRating
+        // может лежать значение от предыдущего прогона.
+        float fps = frameRating != null ? frameRating.getLastFps() : 0f;
+        if (spentLaunch > 5000 && fps >= LIVE_FPS_THRESHOLD) {
+            Log.d(TAG, "Window already rendering after recreate, resuming");
+            onWinStarted();
+        } else {
+            handler.postDelayed(this::resumeAfterRecreate, 2000);
+        }
+    }
+
+    // =====================================================================
+    //  Запуск сессии
+    // =====================================================================
 
     public void startAutoTuning() {
-        Log.d(TAG, "=== START ===");
-        SessionState.candidates.clear();   // каждый новый сеанс начинается с чистого списка
-        SessionState.results.clear();      // прошлогодние результаты не таскаем
-        SessionState.currentIndex = 0;
+        if (SessionState.isRunning) {
+            Log.w(TAG, "Session already running, ignoring start");
+            return;
+        }
+        if (container == null) {
+            Toast.makeText(appContext, "AutoTuner: нет контейнера", Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        ensureStateDir();
         SessionState.isRunning = true;
+        SessionState.phase = Phase.LAUNCHING;
+        SessionState.plan = new ArrayList<>();
+        SessionState.results = new ArrayList<>();
+        SessionState.index = 0;
+        SessionState.sessionStartMs = System.currentTimeMillis();
+        SessionState.gameKey = buildGameKey();
 
-        SessionState.candidates.add(new TunerProfile("Средний", FEXCorePreset.INTERMEDIATE, "1280x800"));
-        SessionState.candidates.add(new TunerProfile("Производительность", FEXCorePreset.PERFORMANCE, "1280x800"));
-        SessionState.candidates.add(new TunerProfile("Extreme", FEXCorePreset.EXTREME, "1280x800"));
+        scenario = Scenario.load(SessionState.gameKey);
 
-        applyProfileAndLaunch();
+        // Снимок текущих настроек — он же baseline-кандидат и точка отката.
+        SessionState.baselineValues = snapshotAxes();
+        SessionState.baselineCandidateId = "baseline";
+
+        buildPlan();
+
+        Log.d(TAG, "=== SESSION START === game=" + SessionState.gameKey
+                + " axes=" + SessionState.baselineValues.keySet()
+                + " plan=" + SessionState.plan.size() + " runs");
+        Toast.makeText(appContext, "Автонастройка: " + SessionState.plan.size()
+                + " прогонов, ~" + estimateMinutes() + " мин", Toast.LENGTH_LONG).show();
+
+        SessionState.index = 0;
+        // Небольшая пауза: startAutoTuning() дёргается из тумблера в UI, и сразу
+        // за ним идёт restartForAutoTuner() + recreate(). Даём обработчику событий
+        // завершить текущий кадр, иначе рестарт приходит в середине раскладки.
+        handler.postDelayed(this::applyCandidateAndLaunch, 1500);
     }
 
-    public void applyProfileAndLaunch() {
-        if (SessionState.currentIndex >= SessionState.candidates.size()) {
+    private String buildGameKey() {
+        String game = (shortcut != null && shortcut.name != null) ? shortcut.name : "container";
+        // имя шортката может содержать пробелы и точки — чистим под имя файла
+        String clean = game.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (clean.length() > 48) clean = clean.substring(0, 48);
+        return clean + "-" + container.id;
+    }
+
+    private int estimateMinutes() {
+        // один прогон ~= launch(60) + warmup + сценарий + measure, грубо 3.5 мин
+        return Math.max(1, Math.round(SessionState.plan.size() * 3.5f));
+    }
+
+    // =====================================================================
+    //  План: baseline + сканирование по осям + подтверждение
+    // =====================================================================
+
+    private void buildPlan() {
+        List<Candidate> plan = new ArrayList<>();
+
+        // 1. baseline первым: без него не с чем сравнивать
+        plan.add(new Candidate("baseline", "Текущие настройки (baseline)",
+                new LinkedHashMap<>(SessionState.baselineValues)));
+
+        // 2. по одному изменению на ось
+        for (String axis : activeAxes()) {
+            String current = SessionState.baselineValues.get(axis);
+            for (String option : axisOptions(axis)) {
+                if (option.equals(current)) continue;
+                Map<String, String> values = new LinkedHashMap<>(SessionState.baselineValues);
+                values.put(axis, option);
+                plan.add(new Candidate(axis + "=" + option,
+                        axisTitle(axis) + ": " + axisLabel(axis, option), values));
+            }
+        }
+
+        // 3. подтверждение победителя откладывается до первых результатов:
+        //    комбинированный кандидат добавляется в planTail().
+        SessionState.plan = plan;
+    }
+
+    /** Какие оси реально доступны на этом контейнере. */
+    private List<String> activeAxes() {
+        List<String> axes = new ArrayList<>();
+        if (isArm64EC()) {
+            axes.add("fexcore");
+        } else {
+            axes.add("box64");
+        }
+        axes.add("screen");
+        if (protonOptions().size() > 1) axes.add("proton");
+        if (dxvkOptions().size() > 1 && readFlag("autotuner_axis_dxvk", false)) axes.add("dxvk");
+        if (!envPresets().isEmpty() && readFlag("autotuner_axis_env", false)) axes.add("env");
+        return axes;
+    }
+
+    private boolean isArm64EC() {
+        try {
+            String id = container.getWineVersion();
+            WineInfo info = WineInfo.fromIdentifier(appContext, contentsManager, id);
+            return info != null && info.isArm64EC();
+        } catch (Exception e) {
+            Log.w(TAG, "isArm64EC failed, assuming arm64ec", e);
+            return true;
+        }
+    }
+
+    private List<String> axisOptions(String axis) {
+        switch (axis) {
+            case "fexcore":
+                return new ArrayList<>(java.util.Arrays.asList(
+                        FEXCorePreset.INTERMEDIATE,
+                        FEXCorePreset.PERFORMANCE,
+                        FEXCorePreset.EXTREME));
+            case "box64":
+                return new ArrayList<>(java.util.Arrays.asList(
+                        Box64Preset.COMPATIBILITY,
+                        Box64Preset.INTERMEDIATE,
+                        Box64Preset.PERFORMANCE));
+            case "screen":
+                return new ArrayList<>(java.util.Arrays.asList(
+                        "1280x800", "1280x720", "1152x720", "1024x640"));
+            case "proton":
+                return protonOptions();
+            case "dxvk":
+                return dxvkOptions();
+            case "env":
+                return new ArrayList<>(envPresets().keySet());
+            default:
+                return new ArrayList<>();
+        }
+    }
+
+    private String axisTitle(String axis) {
+        switch (axis) {
+            case "fexcore": return "FEXCore";
+            case "box64":   return "Box64";
+            case "screen":  return "Разрешение";
+            case "proton":  return "Proton";
+            case "dxvk":    return "DXVK";
+            case "env":     return "ENV";
+            default:        return axis;
+        }
+    }
+
+    private String axisLabel(String axis, String value) {
+        if ("proton".equals(axis)) {
+            try {
+                WineInfo info = WineInfo.fromIdentifier(appContext, contentsManager, value);
+                if (info != null) return "Proton " + info.fullVersion() + " " + info.getArch();
+            } catch (Exception ignored) { }
+        }
+        if ("env".equals(axis)) {
+            Map<String, String> presets = envPresets();
+            String desc = presets.get(value);
+            return desc != null ? desc : value;
+        }
+        return value;
+    }
+
+    private List<String> protonOptions() {
+        List<String> out = new ArrayList<>();
+        try { out.add(WineInfo.MAIN_WINE_VERSION.identifier()); } catch (Exception ignored) { }
+
+        try {
+            for (ProtonPackageManager.PackageInfo pkg : ProtonPackageManager.getPackages()) {
+                if (pkg == null || pkg.identifier == null) continue;
+                if (ProtonPackageManager.isInstalled(appContext, pkg.identifier)
+                        && !out.contains(pkg.identifier)) {
+                    out.add(pkg.identifier);
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "proton packages scan failed", e);
+        }
+
+        try {
+            List<ContentProfile> profiles = contentsManager.getInstalledProfiles(
+                    ContentProfile.ContentType.CONTENT_TYPE_PROTON);
+            if (profiles != null) {
+                for (ContentProfile p : profiles) {
+                    String entry = ContentsManager.getEntryName(p);
+                    if (entry != null && !out.contains(entry)) out.add(entry);
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "proton profiles scan failed", e);
+        }
+
+        String current = container.getWineVersion();
+        if (current != null && !current.isEmpty() && !out.contains(current)) out.add(0, current);
+
+        // Текущий протон всегда первым, но список ограничиваем: каждый прогон это
+        // рестарт + прогрев + сценарий + замер, 4-5 протонов не влезают в бюджет сессии.
+        if (out.size() > MAX_PROTON_CANDIDATES) {
+            List<String> limited = new ArrayList<>(out.subList(0, MAX_PROTON_CANDIDATES));
+            Log.d(TAG, "proton candidates limited: " + out.size() + " -> " + limited);
+            return limited;
+        }
+        return out;
+    }
+
+    private List<String> dxvkOptions() {
+        List<String> out = new ArrayList<>();
+        try {
+            List<ContentProfile> profiles = contentsManager.getInstalledProfiles(
+                    ContentProfile.ContentType.CONTENT_TYPE_DXVK);
+            if (profiles != null) {
+                for (ContentProfile p : profiles) {
+                    // dxwrapperConfig ожидает короткое имя версии
+                    if (p.verName != null && !p.verName.isEmpty() && !out.contains(p.verName)) {
+                        out.add(p.verName);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "dxvk profiles scan failed", e);
+        }
+        return out;
+    }
+
+    /** Дополнительные ENV-наборы. Ключ = имя профиля, значение = человекочитаемое описание. */
+    private Map<String, String> envPresets() {
+        Map<String, String> map = new LinkedHashMap<>();
+        map.put("none", "Без изменений");
+        map.put("cache_off", "Кэш шейдеров выключен");
+        map.put("cache_big", "Кэш шейдеров 2 ГБ");
+        map.put("zink_relaxed", "Zink без строгих проверок");
+        return map;
+    }
+
+    private Map<String, String> envPairs(String preset) {
+        Map<String, String> pairs = new LinkedHashMap<>();
+        if (preset == null) return pairs;
+        switch (preset) {
+            case "cache_off":
+                pairs.put("MESA_SHADER_CACHE_DISABLE", "true");
+                break;
+            case "cache_big":
+                pairs.put("MESA_SHADER_CACHE_DISABLE", "false");
+                pairs.put("MESA_SHADER_CACHE_MAX_SIZE", "2GB");
+                break;
+            case "zink_relaxed":
+                pairs.put("ZINK_DEBUG", "compact,noreorder");
+                pairs.put("MESA_NO_ERROR", "1");
+                break;
+            default:
+                break;
+        }
+        return pairs;
+    }
+
+    // =====================================================================
+    //  Чтение / запись осей
+    // =====================================================================
+
+    private Map<String, String> snapshotAxes() {
+        Map<String, String> snap = new LinkedHashMap<>();
+        for (String axis : activeAxes()) {
+            snap.put(axis, axisRead(axis));
+        }
+        return snap;
+    }
+
+    private String axisRead(String axis) {
+        switch (axis) {
+            case "fexcore":
+                return shortcut != null
+                        ? shortcut.getExtra("fexcorePreset", container.getFEXCorePreset())
+                        : container.getFEXCorePreset();
+            case "box64":
+                return shortcut != null
+                        ? shortcut.getExtra("box64Preset", container.getBox64Preset())
+                        : container.getBox64Preset();
+            case "screen":
+                return shortcut != null
+                        ? shortcut.getExtra("screenSize", container.getScreenSize())
+                        : container.getScreenSize();
+            case "proton":
+                return container.getWineVersion();
+            case "dxvk":
+                return readDxvkVersion();
+            case "env":
+                return "none";
+            default:
+                return "";
+        }
+    }
+
+    private void axisWrite(String axis, String value) {
+        switch (axis) {
+            case "fexcore":
+                if (shortcut != null) shortcut.putExtra("fexcorePreset", value);
+                break;
+            case "box64":
+                if (shortcut != null) shortcut.putExtra("box64Preset", value);
+                break;
+            case "screen":
+                if (shortcut != null) shortcut.putExtra("screenSize", value);
+                break;
+            case "proton":
+                container.setWineVersion(value);
+                break;
+            case "dxvk":
+                writeDxvkVersion(value);
+                break;
+            case "env":
+                applyEnvPreset(value);
+                break;
+            default:
+                break;
+        }
+    }
+
+    /** Достаёт version=... из строки dxwrapperConfig. */
+    private String readDxvkVersion() {
+        return parseDxvkVersion(currentDxvkConfig());
+    }
+
+    /**
+     * Актуальный конфиг DXVK. Activity берёт его из shortcut, если тот есть
+     * (XSDA: shortcut.getExtra("dxwrapperConfig", container.getDXWrapperConfig())),
+     * поэтому читать из контейнера напрямую — значит видеть устаревшее значение.
+     */
+    private String currentDxvkConfig() {
+        if (shortcut != null) {
+            String fromShortcut = shortcut.getExtra("dxwrapperConfig", null);
+            if (fromShortcut != null && !fromShortcut.isEmpty()) return fromShortcut;
+        }
+        return container.getDXWrapperConfig();
+    }
+
+    private static String parseDxvkVersion(String cfg) {
+        if (cfg == null) return "";
+        for (String part : cfg.split(",")) {
+            int eq = part.indexOf('=');
+            if (eq <= 0) continue;
+            if ("version".equals(part.substring(0, eq).trim())) {
+                return part.substring(eq + 1).trim();
+            }
+        }
+        return "";
+    }
+
+    /** Подменяет version=... в dxwrapperConfig, не ломая остальные ключи. */
+    private void writeDxvkVersion(String version) {
+        String cfg = currentDxvkConfig();
+        StringBuilder sb = new StringBuilder();
+        boolean replaced = false;
+        if (cfg != null && !cfg.isEmpty()) {
+            for (String part : cfg.split(",")) {
+                if (part.trim().isEmpty()) continue;
+                String piece = part;
+                int eq = part.indexOf('=');
+                if (eq > 0 && "version".equals(part.substring(0, eq).trim())) {
+                    piece = "version=" + version;
+                    replaced = true;
+                }
+                if (sb.length() > 0) sb.append(',');
+                sb.append(piece);
+            }
+        }
+        if (!replaced) {
+            if (sb.length() > 0) sb.insert(0, "version=" + version + ",");
+            else sb.append("version=").append(version);
+        }
+
+        String result = sb.toString();
+        // Повторяем приоритет Activity: shortcut перекрывает контейнер, значит
+        // писать надо именно туда, иначе следующая версия DXVK не применится.
+        if (shortcut != null) {
+            shortcut.putExtra("dxwrapperConfig", result);
+        } else {
+            container.setDXWrapperConfig(result);
+        }
+    }
+
+    /**
+     * ENV пишется в shortcut, потому что overrideEnvVars живёт в Activity
+     * и не переживает recreate().
+     */
+    private void applyEnvPreset(String preset) {
+        if (shortcut == null) return;
+        String base = shortcut.getExtra("envVars", "");
+        // убираем прошлые добавки тюнера
+        base = base.replaceAll("\\s*MESA_SHADER_CACHE_DISABLE=\\S*", "")
+                   .replaceAll("\\s*MESA_SHADER_CACHE_MAX_SIZE=\\S*", "")
+                   .replaceAll("\\s*ZINK_DEBUG=\\S*", "")
+                   .replaceAll("\\s*MESA_NO_ERROR=\\S*", "")
+                   .trim();
+        StringBuilder sb = new StringBuilder(base);
+        for (Map.Entry<String, String> e : envPairs(preset).entrySet()) {
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(e.getKey()).append('=').append(e.getValue());
+        }
+        if (sb.length() == 0) shortcut.putExtra("envVars", null);
+        else shortcut.putExtra("envVars", sb.toString());
+    }
+
+    private void saveAll() {
+        try {
+            if (shortcut != null) shortcut.saveData();
+        } catch (Exception e) {
+            Log.e(TAG, "shortcut.saveData failed", e);
+        }
+        try {
+            container.saveData();
+        } catch (Exception e) {
+            Log.e(TAG, "container.saveData failed", e);
+        }
+    }
+
+    // =====================================================================
+    //  Применение кандидата и перезапуск
+    // =====================================================================
+
+    private void applyCandidateAndLaunch() {
+        if (!SessionState.isRunning) return;
+
+        if (System.currentTimeMillis() - SessionState.sessionStartMs > SESSION_TIMEOUT_MS) {
+            Log.e(TAG, "Session timeout — aborting");
+            abortSession("превышено время сеанса");
+            return;
+        }
+
+        if (SessionState.index >= SessionState.plan.size()) {
             finishTuning();
             return;
         }
 
-        TunerProfile profile = SessionState.candidates.get(SessionState.currentIndex);
-        Log.d(TAG, "Apply: " + profile.name + " / fex=" + profile.fexPreset + " / " + profile.screenSize);
+        Candidate c = SessionState.plan.get(SessionState.index);
+        Log.d(TAG, "Apply " + (SessionState.index + 1) + "/" + SessionState.plan.size() + ": " + c.id);
 
-        if (shortcut != null) {
-            shortcut.putExtra("fexcorePreset", profile.fexPreset);
-            shortcut.putExtra("screenSize", profile.screenSize);
-            shortcut.saveData();
+        for (Map.Entry<String, String> e : c.values.entrySet()) {
+            axisWrite(e.getKey(), e.getValue());
         }
+        saveAll();
 
-        Toast.makeText(appContext, "Тест " + (SessionState.currentIndex + 1)
-                + "/" + SessionState.candidates.size() + ": " + profile.name, Toast.LENGTH_SHORT).show();
+        resetRunCounters();
+        SessionState.phase = Phase.LAUNCHING;
+        launchStartMs = System.currentTimeMillis();
+
+        Toast.makeText(appContext, "Тест " + (SessionState.index + 1) + "/"
+                + SessionState.plan.size() + ": " + c.label, Toast.LENGTH_SHORT).show();
         updateStatus("запуск…", -1f);
+
+        // предохранитель на случай, если игра вообще не стартанёт
+        handler.postDelayed(this::onLaunchTimeout, LAUNCH_TIMEOUT_MS);
 
         XServerDisplayActivity act = asActivity();
         if (act != null) {
             act.restartForAutoTuner();
         } else {
-            Log.e(TAG, "Context is not XServerDisplayActivity, cannot restart");
-            finishTuning();
+            Log.e(TAG, "context is not XServerDisplayActivity");
+            failCurrentRun("нет доступа к Activity");
+            handler.postDelayed(this::applyCandidateAndLaunch, 2000);
         }
     }
 
+    private void resetRunCounters() {
+        sumFps = 0;
+        fpsCount = 0;
+        worstFps = Float.MAX_VALUE;
+        sumSqFps = 0;
+        liveStreak = 0;
+        runStarted = false;
+        renderWaitStartMs = 0;
+    }
+
+    // =====================================================================
+    //  Фазы прогона
+    // =====================================================================
+
+    /** Вызывается из XServerDisplayActivity, когда появилось окно игры. */
     public void onWinStarted() {
         if (!SessionState.isRunning) return;
-        Log.d(TAG, "Game window detected, waiting for live rendering (FPS > 10)...");
+        if (runStarted) return; // повторный вызов игнорируем
+        runStarted = true;
+
+        handler.removeCallbacks(this::onLaunchTimeout);
+        renderWaitStartMs = System.currentTimeMillis();
+        SessionState.phase = Phase.AWAIT_RENDER;
+
+        Log.d(TAG, "Game window detected, waiting for live rendering");
         updateStatus("Жду живого рендера…", -1f);
-        liveFpsStreak = 0;
+        liveStreak = 0;
+        handler.postDelayed(this::onRenderTimeout, RENDER_TIMEOUT_MS);
         pollForLiveRendering();
+    }
+
+    private void onLaunchTimeout() {
+        if (!SessionState.isRunning || runStarted) return;
+        Log.e(TAG, "Launch timeout — game window never appeared");
+        failCurrentRun("игра не запустилась");
+        handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+    }
+
+    private void onRenderTimeout() {
+        if (!SessionState.isRunning || SessionState.phase != Phase.AWAIT_RENDER) return;
+        Log.e(TAG, "Render timeout — no live FPS detected");
+        failCurrentRun("нет живого рендера (HUD?)");
+        handler.postDelayed(this::applyCandidateAndLaunch, 3000);
     }
 
     private void pollForLiveRendering() {
         handler.postDelayed(() -> {
-            if (!SessionState.isRunning) return;
-            float fps = frameRating != null ? frameRating.getLastFps() : 0;
-            if (fps >= 10f) {
-                liveFpsStreak++;
-                Log.d(TAG, "Live render candidate: " + fps + " FPS (streak " + liveFpsStreak + "/3)");
-                if (liveFpsStreak >= 3) {
-                    Log.d(TAG, "Live rendering confirmed, warming up...");
-                    runPhaseProgress("Прогрев " + (WARMUP_MS / 1000) + " секунд…", WARMUP_MS,
-                            this::executeMacroAndMeasure);
+            if (!SessionState.isRunning || SessionState.phase != Phase.AWAIT_RENDER) return;
+
+            float fps = frameRating != null ? frameRating.getLastFps() : 0f;
+            if (fps >= LIVE_FPS_THRESHOLD) {
+                liveStreak++;
+                if (liveStreak >= LIVE_FPS_STREAK_REQUIRED) {
+                    handler.removeCallbacks(this::onRenderTimeout);
+                    long loadMs = System.currentTimeMillis() - launchStartMs;
+                    Log.d(TAG, "Live rendering confirmed after " + loadMs + "ms");
+                    startWarmup();
                     return;
                 }
             } else {
-                liveFpsStreak = 0;
+                liveStreak = 0;
             }
             pollForLiveRendering();
         }, 1000);
     }
 
-    private void executeMacroAndMeasure() {
-        Log.d(TAG, "Executing macro...");
-        updateStatus("Выполняю макрос…", -1f);
-        try {
-            File file = new File(COORD_FILE_PATH);
-            if (!file.exists() || file.length() == 0) {
-                Log.e(TAG, "Macro file missing/empty");
-                injectEscTwice();
+    private void startWarmup() {
+        SessionState.phase = Phase.WARMUP;
+        runPhaseProgress("Прогрев " + (scenario.warmupMs / 1000) + "с…",
+                scenario.warmupMs, this::executeMacro);
+    }
+
+    /**
+     * Выполняет фазу длительностью durationMs: сразу дёргает следующий шаг через
+     * durationMs и всё это время тикает в статус-строке, чтобы было видно, что
+     * сессия жива. Шаг запускается ровно один раз (guard), даже если recreate()
+     * случится посреди фазы.
+     */
+    private void runPhaseProgress(String text, long durationMs, Runnable next) {
+        if (durationMs < 0) durationMs = 0;
+        final long total = durationMs;
+        final long phaseStart = System.currentTimeMillis();
+        final Runnable step = next;
+
+        // Один запуск следующего шага: и по таймеру, и по факту «время уже вышло».
+        final boolean[] fired = new boolean[]{false};
+        final Runnable fireOnce = () -> {
+            if (fired[0]) return;
+            fired[0] = true;
+            if (!SessionState.isRunning) return;
+            try {
+                step.run();
+            } catch (Throwable t) {
+                Log.e(TAG, "Phase continuation failed", t);
+                failCurrentRun("сбой фазы: " + t);
+                handler.postDelayed(this::applyCandidateAndLaunch, 2000);
+            }
+        };
+
+        updateStatus(text, 0f);
+        handler.postDelayed(fireOnce, total);
+
+        final Runnable[] ticker = new Runnable[1];
+        ticker[0] = () -> {
+            if (fired[0] || !SessionState.isRunning) return;
+            long elapsed = System.currentTimeMillis() - phaseStart;
+            if (elapsed >= total) {
+                fireOnce.run();
                 return;
             }
-            BufferedReader reader = new BufferedReader(new FileReader(file));
+            updateStatus(text, total > 0 ? (float) elapsed / (float) total : 1f);
+            handler.postDelayed(ticker[0], PHASE_TICK_MS);
+        };
+        handler.postDelayed(ticker[0], PHASE_TICK_MS);
+    }
+
+    // --------------------------- макрос ---------------------------
+
+    private void executeMacro() {
+        SessionState.phase = Phase.SCENARIO;
+        updateStatus("Выполняю макрос…", -1f);
+
+        File file = scenario.macroFile();
+        if (file == null || !file.exists() || file.length() == 0) {
+            Log.w(TAG, "Macro missing: " + (file != null ? file.getAbsolutePath() : "null"));
+            skipIntro();
+            return;
+        }
+
+        long totalDelay = 0;
+        int stepCount = 0;
+        try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
             String line;
-            long totalDelay = 0;
-            int stepCount = 0;
             while ((line = reader.readLine()) != null) {
                 if (line.trim().isEmpty()) continue;
                 String[] parts = line.split(",");
-                if (parts.length >= 3) {
-                    try {
-                        final int x = Integer.parseInt(parts[0].trim());
-                        final int y = Integer.parseInt(parts[1].trim());
-                        final long delay = Long.parseLong(parts[2].trim());
-                        final int step = ++stepCount;
-                        handler.postDelayed(() -> {
-                            Log.d(TAG, "Tap " + step + ": " + x + "," + y);
-                            if (touchpadView != null) touchpadView.injectTapAtXServer(x, y, 80);
-                        }, totalDelay);
-                        totalDelay += delay;
-                    } catch (NumberFormatException e) {
-                        Log.e(TAG, "Parse error: " + line, e);
-                    }
+                if (parts.length < 3) continue;
+                final int x;
+                final int y;
+                final long delay;
+                try {
+                    x = Integer.parseInt(parts[0].trim());
+                    y = Integer.parseInt(parts[1].trim());
+                    delay = Long.parseLong(parts[2].trim());
+                } catch (NumberFormatException e) {
+                    Log.e(TAG, "Parse error: " + line, e);
+                    continue;
                 }
+                final int step = ++stepCount;
+                handler.postDelayed(() -> {
+                    Log.d(TAG, "Tap " + step + ": " + x + "," + y);
+                    if (touchpadView != null) touchpadView.injectTapAtXServer(x, y, 80);
+                }, totalDelay);
+                totalDelay += delay;
             }
-            reader.close();
-            handler.postDelayed(this::injectEscTwice, totalDelay + MACRO_TO_ESC_MS);
         } catch (Exception e) {
             Log.e(TAG, "Macro error", e);
-            injectEscTwice();
         }
+
+        if (stepCount == 0) {
+            skipIntro();
+            return;
+        }
+        handler.postDelayed(this::skipIntro, totalDelay + scenario.macroToEscMs);
     }
 
-    private void injectEscTwice() {
-        Log.d(TAG, "Skipping intro: Esc x2 (interval 1s)...");
+    // --------------------------- сценарий ---------------------------
+
+    private void skipIntro() {
+        Log.d(TAG, "Skipping intro: Esc x2");
         XServerDisplayActivity act = asActivity();
         if (act != null) {
             act.tunerInjectEsc();
             handler.postDelayed(act::tunerInjectEsc, 1000);
         }
-        Log.d(TAG, "Waiting " + (WORLD_LOAD_MS / 1000) + "s for world load...");
-        runPhaseProgress("Пропускаю заставку, жду загрузку мира…", WORLD_LOAD_MS, this::startMovement);
+        runPhaseProgress("Пропускаю заставку, жду загрузку мира…",
+                scenario.worldLoadMs, this::doJumps);
     }
 
-    private void startMovement() {
+    private void doJumps() {
         XServerDisplayActivity act = asActivity();
         if (act == null) { startMeasurement(); return; }
-        Log.d(TAG, "=== MOVEMENT: " + JUMP_COUNT + " jumps on spot ===");
-        for (int j = 0; j < JUMP_COUNT; j++) {
-            final long delay = j * JUMP_INTERVAL_MS;
+
+        for (int j = 0; j < scenario.jumpCount; j++) {
+            final long delay = j * scenario.jumpIntervalMs;
             handler.postDelayed(() -> act.tunerKeyHold(KeyEvent.KEYCODE_SPACE, 150), delay);
         }
-        runPhaseProgress("Прыжки на месте…", JUMP_COUNT * JUMP_INTERVAL_MS, this::startWalk);
+        runPhaseProgress("Прыжки на месте…",
+                scenario.jumpCount * scenario.jumpIntervalMs, this::doWalk);
     }
 
-    private void startWalk() {
+    private void doWalk() {
         XServerDisplayActivity act = asActivity();
         if (act == null) { startMeasurement(); return; }
-        Log.d(TAG, "=== MOVEMENT: walk forward " + (WALK_MS / 1000) + "s (W) ===");
-        act.tunerKeyHold(KeyEvent.KEYCODE_W, WALK_MS);
-        // E закрывает обучающие всплывашки: первое окно на 3-й секунде, следом второе через 2 с
-        long[] ePressTimes = {3000, 5000};
-        for (long t : ePressTimes) {
-            handler.postDelayed(() -> {
-                Log.d(TAG, "Pressing E at " + t + "ms");
-                act.tunerKeyHold(KeyEvent.KEYCODE_E, 100);
-            }, t);
+
+        act.tunerKeyHold(KeyEvent.KEYCODE_W, scenario.walkMs);
+        // E закрывает обучающие всплывашки
+        for (long t : new long[]{3000, 5000}) {
+            handler.postDelayed(() -> act.tunerKeyHold(KeyEvent.KEYCODE_E, 100), t);
         }
-        runPhaseProgress("Иду вперёд…", WALK_MS, this::afterWalk);
+        runPhaseProgress("Иду вперёд…", scenario.walkMs, this::doRotate);
     }
 
-    private void afterWalk() {
+    private void doRotate() {
         XServerDisplayActivity act = asActivity();
         if (act == null) { startMeasurement(); return; }
-        Log.d(TAG, "=== MOVEMENT: rotate " + (ROTATE_MS / 1000) + "s ===");
-        act.tunerRotate(ROTATE_MS);
-        // Поворот — последняя фаза, сразу за ним замер: никаких лишних секунд
-        runPhaseProgress("Поворот обзора…", ROTATE_MS, this::startMeasurement);
+
+        act.tunerRotate(scenario.rotateMs);
+        runPhaseProgress("Поворот обзора…", scenario.rotateMs, this::startMeasurement);
     }
+
+    // --------------------------- замер ---------------------------
 
     private void startMeasurement() {
-        Log.d(TAG, "Measuring FPS (" + (MEASURE_MS / 1000) + "s)...");
+        SessionState.phase = Phase.MEASURE;
+        Log.d(TAG, "Measuring FPS (" + (scenario.measureMs / 1000) + "s)…");
+
         sumFps = 0;
         fpsCount = 0;
-        measureStartTime = System.currentTimeMillis();
+        worstFps = Float.MAX_VALUE;
+        sumSqFps = 0;
+        measureStart = System.currentTimeMillis();
+
         if (frameRating != null) frameRating.startTunerDisplay();
 
-        final Runnable measureRunnable = new Runnable() {
-            @Override
-            public void run() {
-                if (!SessionState.isRunning) return;
-                long elapsed = System.currentTimeMillis() - measureStartTime;
-                if (frameRating != null) {
-                    float fps = frameRating.getLastFps();
-                    if (fps > 0) {
-                        frameRating.pushTunerSample(fps);
-                        sumFps += fps;
-                        fpsCount++;
-                    }
-                }
-                float avg = fpsCount > 0 ? sumFps / fpsCount : 0;
-                updateStatus(String.format(Locale.US, "Замер: %.1f FPS (%dс)", avg, elapsed / 1000),
-                        Math.min(1f, elapsed / (float) MEASURE_MS));
-                if (elapsed >= MEASURE_MS) {
-                    if (fpsCount < 10) Log.w(TAG, "Watchdog: only " + fpsCount + " samples");
-                    finishMeasurement();
-                } else {
-                    handler.postDelayed(this, SAMPLE_INTERVAL_MS);
-                }
-            }
-        };
-        handler.post(measureRunnable);
+        handler.post(this::tickMeasurement);
+    }
+
+    /**
+     * Один тик замера. Вынесен отдельно, потому что после recreate() нужно
+     * продолжить уже начатый замер, а локальный Runnable из startMeasurement()
+     * к тому моменту потерян вместе со старым Handler.
+     */
+    private void tickMeasurement() {
+        if (!SessionState.isRunning || SessionState.phase != Phase.MEASURE) return;
+
+        long elapsed = System.currentTimeMillis() - measureStart;
+        float fps = frameRating != null ? frameRating.getLastFps() : 0f;
+
+        // первые 2 секунды — стабилизация после смены сцены, в статистику не берём
+        boolean settling = elapsed < 2000;
+        if (fps > 0 && !settling) {
+            if (frameRating != null) frameRating.pushTunerSample(fps);
+            sumFps += fps;
+            sumSqFps += fps * fps;
+            if (fps < worstFps) worstFps = fps;
+            fpsCount++;
+        }
+
+        float avg = fpsCount > 0 ? sumFps / fpsCount : 0f;
+        updateStatus(String.format(Locale.US, "Замер: %.1f FPS (%dс, n=%d)",
+                        avg, elapsed / 1000, fpsCount),
+                Math.min(1f, elapsed / (float) scenario.measureMs));
+
+        if (elapsed >= scenario.measureMs) {
+            finishMeasurement();
+        } else {
+            handler.postDelayed(this::tickMeasurement, SAMPLE_INTERVAL_MS);
+        }
     }
 
     private void finishMeasurement() {
-        float avg = fpsCount > 0 ? (sumFps / fpsCount) : 0;
-        if (frameRating != null) frameRating.finishTunerDisplay(avg);
-        TunerProfile profile = SessionState.candidates.get(SessionState.currentIndex);
-        Log.d(TAG, "RESULT: " + profile.name + " = " + avg + " FPS (" + fpsCount + " samples)");
-        SessionState.results.add(new Result(profile.name, avg));
+        Candidate c = SessionState.plan.get(SessionState.index);
+        RunResult r = new RunResult(c.id, c.label, new LinkedHashMap<>(c.values));
+
+        if (fpsCount < 5) {
+            r.failed = true;
+            r.failReason = "мало сэмплов (" + fpsCount + ")";
+            r.samples = fpsCount;
+            Log.w(TAG, "Too few samples: " + fpsCount);
+        } else {
+            r.avgFps = sumFps / fpsCount;
+            r.worstFps = worstFps == Float.MAX_VALUE ? 0f : worstFps;
+            float mean = r.avgFps;
+            float variance = Math.max(0f, (sumSqFps / fpsCount) - mean * mean);
+            r.stdev = (float) Math.sqrt(variance);
+            r.samples = fpsCount;
+            r.loadMs = renderWaitStartMs > 0 ? (renderWaitStartMs - launchStartMs) : -1;
+        }
+        r.baseline = SessionState.index == 0;
+
+        if (frameRating != null) frameRating.finishTunerDisplay(r.avgFps);
+
+        SessionState.results.add(r);
+        Log.d(TAG, String.format(Locale.US,
+                "RESULT %s: avg=%.1f worst=%.1f sd=%.1f n=%d failed=%s %s",
+                r.label, r.avgFps, r.worstFps, r.stdev, r.samples, r.failed,
+                r.failReason != null ? r.failReason : ""));
+
+        SessionState.index++;
+
+        // после первичного сканирования добавляем комбинированного кандидата
+        maybeAddConfirmationCandidates();
+
+        saveResults();
         updateStatus("готово", -1f);
-        SessionState.currentIndex++;
-        handler.postDelayed(this::applyProfileAndLaunch, 3000);
+        SessionState.phase = Phase.LAUNCHING;
+        handler.postDelayed(this::applyCandidateAndLaunch, 3000);
     }
+
+    private void failCurrentRun(String reason) {
+        if (SessionState.index >= SessionState.plan.size()) return;
+        Candidate c = SessionState.plan.get(SessionState.index);
+        RunResult r = new RunResult(c.id, c.label, new LinkedHashMap<>(c.values));
+        r.failed = true;
+        r.failReason = reason;
+        r.baseline = SessionState.index == 0;
+        SessionState.results.add(r);
+        Log.e(TAG, "RUN FAILED " + r.label + ": " + reason);
+        SessionState.index++;
+        maybeAddConfirmationCandidates();
+        saveResults();
+    }
+
+    /**
+     * Умный отбор: вместо полного перебора всех сочетаний
+     * берём лучшее значение по каждой оси и проверяем одну сборку из них.
+     */
+    private void maybeAddConfirmationCandidates() {
+        // добавляем только один раз, когда пройдены все изолированные прогоны
+        if (SessionState.results.size() < SessionState.plan.size()) return;
+        if (SessionState.plan.size() >= activeAxes().size() * 4 + 3) return; // уже добавляли
+
+        RunResult baseline = baselineResult();
+        if (baseline == null || !baseline.valid()) {
+            Log.w(TAG, "No valid baseline — skipping combination stage");
+            return;
+        }
+
+        Map<String, String> best = new LinkedHashMap<>(SessionState.baselineValues);
+
+        for (String axis : activeAxes()) {
+            RunResult bestForAxis = null;
+            for (RunResult r : SessionState.results) {
+                if (r.failed || r.baseline) continue;
+                if (!r.candidateId.startsWith(axis + "=")) continue;
+                if (bestForAxis == null || r.avgFps > bestForAxis.avgFps) bestForAxis = r;
+            }
+            if (bestForAxis == null) continue;
+            // берём ось, только если она реально дала прирост над baseline
+            if (bestForAxis.avgFps > baseline.avgFps * (1f + MIN_GAIN_PCT / 100f)) {
+                for (Map.Entry<String, String> e : bestForAxis.values.entrySet()) {
+                    if (!e.getKey().equals(axis)) continue;
+                    if (!e.getValue().equals(SessionState.baselineValues.get(axis))) {
+                        best.put(axis, e.getValue());
+                    }
+                }
+            }
+        }
+
+        boolean changed = false;
+        for (Map.Entry<String, String> e : best.entrySet()) {
+            if (!e.getValue().equals(SessionState.baselineValues.get(e.getKey()))) {
+                changed = true;
+                break;
+            }
+        }
+        if (!changed) {
+            Log.d(TAG, "No axis beat baseline — combination stage skipped");
+            return;
+        }
+
+        Candidate combined = new Candidate("combined", "Комбинация лидеров", best);
+        SessionState.plan.add(combined);
+        // и один повтор для проверки стабильности
+        SessionState.plan.add(new Candidate("combined_confirm", "Комбинация (повтор)", 
+                new LinkedHashMap<>(best)));
+        Log.d(TAG, "Added combination candidate: " + best);
+    }
+
+    private RunResult baselineResult() {
+        for (RunResult r : SessionState.results) if (r.baseline) return r;
+        return null;
+    }
+
+    // =====================================================================
+    //  Финал
+    // =====================================================================
 
     private void finishTuning() {
+        SessionState.phase = Phase.DONE;
         SessionState.isRunning = false;
-        Log.d(TAG, "=== DONE ===");
-        Result best = null;
-        for (Result r : SessionState.results) {
-            Log.d(TAG, "Result: " + r.profileName + " -> " + r.averageFps);
-            if (best == null || r.averageFps > best.averageFps) best = r;
+
+        RunResult baseline = baselineResult();
+
+        // медиана по повторным прогонам одинаковой конфигурации
+        Map<String, List<RunResult>> groups = new LinkedHashMap<>();
+        for (RunResult r : SessionState.results) {
+            if (!r.valid()) continue;
+            String key = valuesKey(r.values);
+            List<RunResult> list = groups.get(key);
+            if (list == null) { list = new ArrayList<>(); groups.put(key, list); }
+            list.add(r);
         }
-        if (best != null) {
-            Log.d(TAG, "WINNER: " + best.profileName);
-            Toast.makeText(appContext, "Победитель: " + best.profileName
-                    + " (" + best.averageFps + " FPS)", Toast.LENGTH_LONG).show();
-            updateStatus("Победитель: " + best.profileName + " — "
-                    + String.format(Locale.US, "%.1f FPS", best.averageFps), -1f);
-            for (TunerProfile p : SessionState.candidates) {
-                if (p.name.equals(best.profileName) && shortcut != null) {
-                    shortcut.putExtra("fexcorePreset", p.fexPreset);
-                    shortcut.putExtra("screenSize", p.screenSize);
-                    shortcut.saveData();
-                    break;
-                }
+
+        RunResult best = null;
+        for (List<RunResult> group : groups.values()) {
+            if (group.isEmpty()) continue;
+            RunResult rep = medianOf(group);
+            if (best == null || rep.avgFps > best.avgFps) best = rep;
+        }
+
+        String verdict;
+        if (best == null) {
+            verdict = "Нет валидных прогонов — настройки не изменены";
+            Log.e(TAG, verdict);
+        } else if (baseline == null || !baseline.valid()) {
+            verdict = "Нет baseline — оставляю текущие настройки";
+            Log.e(TAG, verdict);
+        } else if (valuesKey(best.values).equals(valuesKey(baseline.values))) {
+            verdict = String.format(Locale.US,
+                    "Текущие настройки уже лучшие (%.1f FPS)", baseline.avgFps);
+        } else {
+            float gain = (best.avgFps - baseline.avgFps) / Math.max(1f, baseline.avgFps) * 100f;
+            boolean worstOk = best.worstFps >= baseline.worstFps * (1f - MAX_WORST_DROP_PCT / 100f);
+            if (gain >= MIN_GAIN_PCT && worstOk) {
+                verdict = String.format(Locale.US,
+                        "Принято: +%.1f%% (%.1f → %.1f FPS)",
+                        gain, baseline.avgFps, best.avgFps);
+                applyValues(best.values);
+            } else if (gain >= MIN_GAIN_PCT) {
+                verdict = String.format(Locale.US,
+                        "Отклонено: средний выше на %.1f%%, но худшее окно хуже на >%.0f%%",
+                        gain, MAX_WORST_DROP_PCT);
+                applyValues(baseline.values);
+            } else {
+                verdict = String.format(Locale.US,
+                        "Прирост %.1f%% ниже порога %.0f%% — оставляю как было", gain, MIN_GAIN_PCT);
+                applyValues(baseline.values);
             }
         }
-        // Панель больше не показываем: через 3 секунды игра закрывается сама
+
+        Log.d(TAG, "=== SESSION DONE === " + verdict);
+        Toast.makeText(appContext, verdict, Toast.LENGTH_LONG).show();
+        updateStatus(verdict, -1f);
+
+        saveResults();
+
         XServerDisplayActivity act = asActivity();
-        if (act != null) handler.postDelayed(act::closeAfterTuner, 3000);
+        if (act != null) handler.postDelayed(act::closeAfterTuner, 4000);
     }
 
-    // --- фаза с живым прогресс-баром: текст + процент заполнения раз в секунду ---
-    private void runPhaseProgress(String text, long totalMs, Runnable end) {
-        final long start = System.currentTimeMillis();
-        final Runnable tick = new Runnable() {
-            @Override
-            public void run() {
-                if (!SessionState.isRunning) return;
-                long elapsed = System.currentTimeMillis() - start;
-                if (elapsed >= totalMs) {
-                    end.run();
-                    return;
-                }
-                updateStatus(text + " (" + (elapsed / 1000) + "с)",
-                        Math.min(1f, elapsed / (float) totalMs));
-                handler.postDelayed(this, 1000);
+    private void applyValues(Map<String, String> values) {
+        for (Map.Entry<String, String> e : values.entrySet()) {
+            axisWrite(e.getKey(), e.getValue());
+        }
+        saveAll();
+        Log.d(TAG, "Applied: " + values);
+    }
+
+    private void abortSession(String reason) {
+        Log.e(TAG, "ABORT: " + reason);
+        SessionState.isRunning = false;
+        SessionState.phase = Phase.IDLE;
+        handler.removeCallbacksAndMessages(null);
+        applyValues(SessionState.baselineValues);
+        Toast.makeText(appContext, "Автонастройка прервана: " + reason, Toast.LENGTH_LONG).show();
+        XServerDisplayActivity act = asActivity();
+        if (act != null) act.closeAfterTuner();
+    }
+
+    private static String valuesKey(Map<String, String> values) {
+        StringBuilder sb = new StringBuilder();
+        List<String> keys = new ArrayList<>(values.keySet());
+        Collections.sort(keys);
+        for (String k : keys) sb.append(k).append('=').append(values.get(k)).append(';');
+        return sb.toString();
+    }
+
+    private static RunResult medianOf(List<RunResult> group) {
+        if (group.size() == 1) return group.get(0);
+        List<RunResult> sorted = new ArrayList<>(group);
+        Collections.sort(sorted, (a, b) -> Float.compare(a.avgFps, b.avgFps));
+        return sorted.get(sorted.size() / 2);
+    }
+
+    // =====================================================================
+    //  Персист результатов
+    // =====================================================================
+
+    private void ensureStateDir() {
+        File dir = new File(STATE_DIR);
+        if (!dir.exists() && !dir.mkdirs()) Log.w(TAG, "Cannot create " + STATE_DIR);
+    }
+
+    private void saveResults() {
+        try {
+            ensureStateDir();
+            JSONObject root = new JSONObject();
+            root.put("game", SessionState.gameKey);
+            root.put("containerId", container.id);
+            root.put("timestamp", System.currentTimeMillis());
+            root.put("arm64ec", isArm64EC());
+            root.put("phase", SessionState.phase.name());
+
+            JSONArray arr = new JSONArray();
+            for (RunResult r : SessionState.results) {
+                JSONObject o = new JSONObject();
+                o.put("candidate", r.candidateId);
+                o.put("label", r.label);
+                o.put("avgFps", r.avgFps);
+                o.put("worstFps", r.worstFps);
+                o.put("stdev", r.stdev);
+                o.put("samples", r.samples);
+                o.put("loadMs", r.loadMs);
+                o.put("failed", r.failed);
+                o.put("baseline", r.baseline);
+                if (r.failReason != null) o.put("reason", r.failReason);
+                JSONObject v = new JSONObject();
+                for (Map.Entry<String, String> e : r.values.entrySet()) v.put(e.getKey(), e.getValue());
+                o.put("values", v);
+                arr.put(o);
             }
-        };
-        updateStatus(text, 0f);
-        handler.postDelayed(tick, 1000);
+            root.put("runs", arr);
+
+            File out = new File(STATE_DIR, "results-" + SessionState.gameKey + ".json");
+            try (FileWriter w = new FileWriter(out, false)) {
+                w.write(root.toString(2));
+            }
+            Log.d(TAG, "Saved " + out.getAbsolutePath());
+        } catch (Exception e) {
+            Log.e(TAG, "saveResults failed", e);
+        }
     }
 
-    private XServerDisplayActivity asActivity() {
-        return (context instanceof XServerDisplayActivity) ? (XServerDisplayActivity) context : null;
-    }
+    // =====================================================================
+    //  Интерфейс с Activity
+    // =====================================================================
 
     private void updateStatus(String text, float progress) {
         XServerDisplayActivity act = asActivity();
         if (act != null) act.showTunerStatus(rebuildPanel(text), progress);
     }
 
-    // Собирает текст инфо-панели: заголовок, список кандидатов с результатами, лидер
     private String rebuildPanel(String stageText) {
         StringBuilder sb = new StringBuilder();
-        int n = SessionState.candidates.size();
-        boolean allDone = SessionState.currentIndex >= n;
+        int total = SessionState.plan.size();
 
-        if (!allDone && SessionState.isRunning) {
-            sb.append("Тест ").append(SessionState.currentIndex + 1).append("/").append(n)
-              .append(": ").append(SessionState.candidates.get(SessionState.currentIndex).name).append('\n');
+        if (SessionState.isRunning && SessionState.index < total) {
+            sb.append("Тест ").append(SessionState.index + 1).append('/').append(total)
+              .append(": ").append(SessionState.plan.get(SessionState.index).label).append('\n');
         }
 
-        for (int i = 0; i < n; i++) {
-            TunerProfile p = SessionState.candidates.get(i);
-            Result done = null;
-            for (Result r : SessionState.results) {
-                if (r.profileName.equals(p.name)) { done = r; break; }
-            }
-            if (done != null) {
-                sb.append("✓ ").append(p.name).append(" — ")
-                  .append(String.format(Locale.US, "%.1f FPS", done.averageFps)).append('\n');
-            } else if (SessionState.isRunning && i == SessionState.currentIndex) {
-                sb.append("▶ ").append(p.name).append(": ").append(stageText).append('\n');
+        RunResult baseline = baselineResult();
+        if (baseline != null && baseline.valid()) {
+            sb.append("□ baseline: ")
+              .append(String.format(Locale.US, "%.1f FPS", baseline.avgFps)).append('\n');
+        }
+
+        int shown = 0;
+        for (RunResult r : SessionState.results) {
+            if (r.baseline) continue;
+            if (shown >= 5) break;
+            shown++;
+            if (r.failed) {
+                sb.append("✗ ").append(r.label).append(" — ").append(r.failReason).append('\n');
             } else {
-                sb.append("· ").append(p.name).append('\n');
+                float gain = baseline != null && baseline.valid() && baseline.avgFps > 0
+                        ? (r.avgFps - baseline.avgFps) / baseline.avgFps * 100f : 0f;
+                sb.append(gain >= 0 ? "✓ " : "· ").append(r.label).append(" — ")
+                  .append(String.format(Locale.US, "%.1f (%+.1f%%)", r.avgFps, gain)).append('\n');
             }
         }
 
-        if (allDone) {
-            sb.append(stageText); // строка «Победитель: …»
-        } else if (!SessionState.results.isEmpty()) {
-            Result leader = null;
-            for (Result r : SessionState.results) {
-                if (leader == null || r.averageFps > leader.averageFps) leader = r;
-            }
-            if (leader != null) {
-                sb.append("Лидер: ").append(leader.profileName).append(" (")
-                  .append(String.format(Locale.US, "%.1f FPS", leader.averageFps)).append(")");
-            }
-        }
+        if (!SessionState.isRunning) sb.append(stageText);
+        else sb.append(stageText);
         return sb.toString();
     }
+
+    private XServerDisplayActivity asActivity() {
+        // Вторая ветка раньше возвращала Context — это не компилировалось.
+        // Все вызывающие места уже проверяют результат на null.
+        return (context instanceof XServerDisplayActivity) ? (XServerDisplayActivity) context : null;
+    }
+
+    private boolean readFlag(String key, boolean fallback) {
+        try {
+            // ВАЖНО: Activity читает свои флаги из default SharedPreferences
+            // (PreferenceManager.getDefaultSharedPreferences), поэтому отдельный
+            // файл "autotuner_prefs" давал всегда fallback — оси DXVK/ENV молча выпадали.
+            return PreferenceManager.getDefaultSharedPreferences(appContext)
+                    .getBoolean(key, fallback);
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    // =====================================================================
+    //  Сценарий (тайминги + макрос), с фолбэком на дефолты
+    // =====================================================================
+
+    static class Scenario {
+        long warmupMs = DEFAULT_WARMUP_MS;
+        long macroToEscMs = DEFAULT_MACRO_TO_ESC;
+        long worldLoadMs = DEFAULT_WORLD_LOAD_MS;
+        long walkMs = DEFAULT_WALK_MS;
+        long rotateMs = DEFAULT_ROTATE_MS;
+        int jumpCount = DEFAULT_JUMP_COUNT;
+        long jumpIntervalMs = DEFAULT_JUMP_INTERVAL;
+        long measureMs = DEFAULT_MEASURE_MS;
+        String macroPath;
+
+        File macroFile() {
+            if (macroPath != null) {
+                File f = new File(macroPath);
+                if (f.exists()) return f;
+            }
+            return new File(LEGACY_MACRO);
+        }
+
+        static Scenario load(String gameKey) {
+            Scenario s = new Scenario();
+            File dir = new File(STATE_DIR);
+            File perGame = new File(dir, "scenario-" + gameKey + ".json");
+            File generic = new File(dir, "scenario-default.json");
+            File src = perGame.exists() ? perGame : (generic.exists() ? generic : null);
+
+            if (src != null) {
+                try {
+                    String json = readAll(src);
+                    JSONObject o = new JSONObject(json);
+                    s.warmupMs = o.optLong("warmupMs", s.warmupMs);
+                    s.macroToEscMs = o.optLong("macroToEscMs", s.macroToEscMs);
+                    s.worldLoadMs = o.optLong("worldLoadMs", s.worldLoadMs);
+                    s.walkMs = o.optLong("walkMs", s.walkMs);
+                    s.rotateMs = o.optLong("rotateMs", s.rotateMs);
+                    s.jumpCount = o.optInt("jumpCount", s.jumpCount);
+                    s.jumpIntervalMs = o.optLong("jumpIntervalMs", s.jumpIntervalMs);
+                    s.measureMs = o.optLong("measureMs", s.measureMs);
+                    s.macroPath = o.optString("macroPath", null);
+                    if (s.macroPath != null && s.macroPath.isEmpty()) s.macroPath = null;
+                    Log.d(TAG, "Scenario loaded from " + src.getName());
+                } catch (Exception e) {
+                    Log.e(TAG, "scenario parse failed, using defaults", e);
+                }
+            }
+
+            if (s.macroPath == null) {
+                File perGameMacro = new File(dir, "macro-" + gameKey + ".txt");
+                if (perGameMacro.exists()) s.macroPath = perGameMacro.getAbsolutePath();
+            }
+            return s;
+        }
+
+        private static String readAll(File f) throws Exception {
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+                String line;
+                while ((line = r.readLine()) != null) sb.append(line).append('\n');
+            }
+            return sb.toString();
+        }
+    }
+
+    // =====================================================================
+    //  Управление
+    // =====================================================================
 
     public void clearTimers() {
         handler.removeCallbacksAndMessages(null);
     }
 
+    /** Ручная остановка пользователем: настройки не откатываем, но сессию закрываем. */
     public void stop() {
         clearTimers();
         SessionState.isRunning = false;
+        SessionState.phase = Phase.IDLE;
+    }
+
+    /** Полный сброс статического состояния — на случай залипшей сессии. */
+    public static void resetSession() {
+        SessionState.isRunning = false;
+        SessionState.phase = Phase.IDLE;
+        SessionState.plan = new ArrayList<>();
+        SessionState.results = new ArrayList<>();
+        SessionState.index = 0;
     }
 }
