@@ -170,6 +170,15 @@ public class AutoTuner {
     private static long launchStartMs;
     private static long renderWaitStartMs;
     private static boolean runStarted;
+    /**
+     * Номер текущего прогона. Инкремент в resetRunCounters() «обесценивает» все
+     * таймауты, поставленные для предыдущего прогона. Без этого запоздавший
+     * onRenderTimeout от прошлого кандидата прилетал уже во время следующего и
+     * записывал ему лишний failed-результат.
+     */
+    private static int runSeq;
+    /** Прогон уже признан неудачным: второй таймаут не должен его «добивать». */
+    private static boolean runFailed;
 
     // сценарий
     private static Scenario scenario;
@@ -218,7 +227,8 @@ public class AutoTuner {
             long now = System.currentTimeMillis();
             long spentRender = renderWaitStartMs > 0 ? now - renderWaitStartMs : 0;
             long leftRender = RENDER_TIMEOUT_MS - spentRender;
-            if (leftRender > 0) handler.postDelayed(this::onRenderTimeout, leftRender);
+            final int seq = runSeq;
+            if (leftRender > 0) handler.postDelayed(() -> onRenderTimeout(seq), leftRender);
 
             if (measureStart > 0) {
                 // Мы были в замере — просто продолжаем тикать.
@@ -234,12 +244,13 @@ public class AutoTuner {
         // Прогон формально не начат: либо окно не успело появиться, либо onWinStarted потерялся.
         long spentLaunch = launchStartMs > 0 ? System.currentTimeMillis() - launchStartMs : 0;
         if (spentLaunch > LAUNCH_TIMEOUT_MS) {
-            onLaunchTimeout();
+            onLaunchTimeout(runSeq);
             return;
         }
         long leftLaunch = LAUNCH_TIMEOUT_MS - spentLaunch;
         if (leftLaunch > 0 && launchStartMs > 0) {
-            handler.postDelayed(this::onLaunchTimeout, leftLaunch);
+            final int lseq = runSeq;
+            handler.postDelayed(() -> onLaunchTimeout(lseq), leftLaunch);
         }
         // Если HUD уже отдаёт живой FPS — считаем, что окно есть, и стартуем опрос сами.
         // Но не раньше, чем пройдёт пара секунд: сразу после recreate() в FrameRating
@@ -704,7 +715,8 @@ public class AutoTuner {
         updateStatus("запуск…", -1f);
 
         // предохранитель на случай, если игра вообще не стартанёт
-        handler.postDelayed(this::onLaunchTimeout, LAUNCH_TIMEOUT_MS);
+        final int lseq = runSeq;
+        handler.postDelayed(() -> onLaunchTimeout(lseq), LAUNCH_TIMEOUT_MS);
 
         XServerDisplayActivity act = asActivity();
         if (act != null) {
@@ -723,7 +735,10 @@ public class AutoTuner {
         sumSqFps = 0;
         liveStreak = 0;
         runStarted = false;
+        runFailed = false;
+        runSeq++;
         renderWaitStartMs = 0;
+        measureStart = 0;
     }
 
     // =====================================================================
@@ -735,41 +750,47 @@ public class AutoTuner {
         if (!SessionState.isRunning) return;
         if (runStarted) return; // повторный вызов игнорируем
         runStarted = true;
-
-        handler.removeCallbacks(this::onLaunchTimeout);
         renderWaitStartMs = System.currentTimeMillis();
         SessionState.phase = Phase.AWAIT_RENDER;
-
         Log.d(TAG, "Game window detected, waiting for live rendering");
         updateStatus("Жду живого рендера…", -1f);
         liveStreak = 0;
-        handler.postDelayed(this::onRenderTimeout, RENDER_TIMEOUT_MS);
+        final int seq = runSeq;
+        handler.postDelayed(() -> onRenderTimeout(seq), RENDER_TIMEOUT_MS);
         pollForLiveRendering();
     }
-
-    private void onLaunchTimeout() {
+    /**
+     * Таймауты ниже «поколенческие»: они запоминают номер прогона, для которого
+     * были поставлены, и молча выходят, если прогон уже сменился (runSeq) или уже
+     * признан неудачным (runFailed). Это надёжнее, чем removeCallbacks(method ref):
+     * захватывающий method reference создаёт новый объект при каждом вычислении,
+     * поэтому removeCallbacks(this::onRenderTimeout) физически не может снять
+     * ранее поставленный колбэк.
+     */
+    private void onLaunchTimeout(int seq) {
+        if (seq != runSeq || runFailed) return;
         if (!SessionState.isRunning || runStarted) return;
         Log.e(TAG, "Launch timeout — game window never appeared");
         failCurrentRun("игра не запустилась");
         handler.postDelayed(this::applyCandidateAndLaunch, 3000);
     }
-
-    private void onRenderTimeout() {
+    private void onRenderTimeout(int seq) {
+        if (seq != runSeq || runFailed) return;
         if (!SessionState.isRunning || SessionState.phase != Phase.AWAIT_RENDER) return;
         Log.e(TAG, "Render timeout — no live FPS detected");
         failCurrentRun("нет живого рендера (HUD?)");
         handler.postDelayed(this::applyCandidateAndLaunch, 3000);
     }
-
     private void pollForLiveRendering() {
         handler.postDelayed(() -> {
             if (!SessionState.isRunning || SessionState.phase != Phase.AWAIT_RENDER) return;
-
+            if (runFailed) return;
             float fps = frameRating != null ? frameRating.getLastFps() : 0f;
             if (fps >= LIVE_FPS_THRESHOLD) {
                 liveStreak++;
                 if (liveStreak >= LIVE_FPS_STREAK_REQUIRED) {
-                    handler.removeCallbacks(this::onRenderTimeout);
+                    // Снимать onRenderTimeout через removeCallbacks бессмысленно (см. комментарий
+                    // выше): он сам выйдет, потому что фаза уже не AWAIT_RENDER.
                     long loadMs = System.currentTimeMillis() - launchStartMs;
                     Log.d(TAG, "Live rendering confirmed after " + loadMs + "ms");
                     startWarmup();
@@ -1017,7 +1038,9 @@ public class AutoTuner {
     }
 
     private void failCurrentRun(String reason) {
+        if (runFailed) return; // второй таймаут по тому же прогону игнорируем
         if (SessionState.index >= SessionState.plan.size()) return;
+        runFailed = true;
         Candidate c = SessionState.plan.get(SessionState.index);
         RunResult r = new RunResult(c.id, c.label, new LinkedHashMap<>(c.values));
         r.failed = true;
