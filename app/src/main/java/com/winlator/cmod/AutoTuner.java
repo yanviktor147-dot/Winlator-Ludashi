@@ -19,6 +19,10 @@ import com.winlator.cmod.core.WineInfo;
 import com.winlator.cmod.fexcore.FEXCorePreset;
 import com.winlator.cmod.widget.FrameRating;
 import com.winlator.cmod.widget.TouchpadView;
+import com.winlator.cmod.xserver.Property;
+import com.winlator.cmod.xserver.Window;
+import com.winlator.cmod.xserver.WindowManager;
+import com.winlator.cmod.xserver.XServer;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -86,6 +90,27 @@ public class AutoTuner {
 
     private static final int LIVE_FPS_STREAK_REQUIRED = 3;
     private static final float LIVE_FPS_THRESHOLD = 10f;
+
+    // --- детект срыва запуска (без машинного зрения) ---
+    //  Отдельного опроса окон нет: детект событийный — подписка на свойства
+    //  X11-окон плюс проверка внутри уже существующего тика pollForLiveRendering.
+    /** Окно меньше этой доли экрана считается диалогом, а не игрой. */
+    private static final float DIALOG_MAX_SCREEN_RATIO = 0.7f;
+    /**
+     * Признаки срыва в заголовке окна. Список намеренно узкий: ложный срыв
+     * дороже пропущенного, потому что убивает валидный прогон.
+     */
+    private static final String[] FAILURE_TITLE_MARKERS = {
+            "error", "not found", "cannot find", "can't find", "no such file",
+            "failed to", "fatal", "crash", "exception",
+            "ошибка", "не найден", "не удалось", "сбой"
+    };
+    /**
+     * Страховка на случай, если окна-диалога нет, а кадров тоже нет: столько
+     * миллисекунд ровного нуля в HUD считаем признаком зависшего/не стартовавшего
+     * запуска. 60с вместо 150с — экономит полторы минуты на каждом провале.
+     */
+    private static final long EARLY_ZERO_FPS_MS = 60000;
 
     // =====================================================================
     //  Состояние сессии
@@ -179,6 +204,12 @@ public class AutoTuner {
     private static int runSeq;
     /** Прогон уже признан неудачным: второй таймаут не должен его «добивать». */
     private static boolean runFailed;
+    /**
+     * Заголовок окна, в котором найден признак срыва (WM_NAME). Пишется из
+     * X-потока при изменении свойств окна, читается из main-потока в вотчдоге.
+     * volatile — единственный писатель X-поток, читатель main.
+     */
+    private static volatile String startupFailureTitle;
 
     // сценарий
     private static Scenario scenario;
@@ -739,6 +770,7 @@ public class AutoTuner {
         runSeq++;
         renderWaitStartMs = 0;
         measureStart = 0;
+        startupFailureTitle = null;
     }
 
     // =====================================================================
@@ -757,7 +789,150 @@ public class AutoTuner {
         liveStreak = 0;
         final int seq = runSeq;
         handler.postDelayed(() -> onRenderTimeout(seq), RENDER_TIMEOUT_MS);
+        startStartupWatchdog(seq);
         pollForLiveRendering();
+    }
+
+    // =====================================================================
+    //  Детект «игра не запустилась»
+    //
+    //  Машинное зрение не нужно: Wine рисует диалоги ошибок как обычные окна
+    //  внутри X11-сервера форка, а WindowManager умеет отдавать их заголовки
+    //  (WM_NAME). Поэтому срыв запуска виден как окно с текстом «Error»,
+    //  «File not found» и т.п. — либо как маленькое окно вместо полноэкранного.
+    //
+    //  Что проверяется:
+    //   1) заголовок фокусного окна содержит признак срыва, И окно меньше
+    //      DIALOG_MAX_SCREEN_RATIO экрана (защита от игры, у которой слово
+    //      "error" в названии миссии попало в заголовок);
+    //   2) подстраховка — HUD отдаёт ровно 0 кадров дольше EARLY_ZERO_FPS_MS.
+    // =====================================================================
+
+    /**
+     * Слушает изменения свойств X11-окон и запоминает заголовок с признаком
+     * срыва. Регистрируется один раз на прогон: подписка живёт в WindowManager,
+     * а он пересоздаётся вместе с XServer, поэтому залипнуть между прогонами
+     * не может.
+     */
+    private void startStartupWatchdog(int seq) {
+        XServer xServer = obtainXServer();
+        if (xServer == null) {
+            Log.w(TAG, "No XServer — window title watchdog disabled");
+            return;
+        }
+        WindowManager wm = xServer.windowManager;
+        if (wm == null) return;
+        final int screenW = xServer.screenInfo.width;
+        final int screenH = xServer.screenInfo.height;
+        WindowManager.OnWindowModificationListener listener =
+                new WindowManager.OnWindowModificationListener() {
+            // WM_NAME у диалога может прийти до маппинга окна, поэтому слушаем
+            // оба события: изменение свойства и появление/показ окна.
+            @Override
+            public void onModifyWindowProperty(Window window, Property property) {
+                if (seq != runSeq || runFailed) return;
+                inspectWindowTitle(window, screenW, screenH);
+            }
+
+            @Override
+            public void onMapWindow(Window window) {
+                if (seq != runSeq || runFailed) return;
+                inspectWindowTitle(window, screenW, screenH);
+            }
+        };
+        wm.addOnWindowModificationListener(listener);
+        // Окно-диалог могло появиться до подписки — проверяем то, что уже есть.
+        checkExistingWindows(wm, screenW, screenH);
+    }
+
+    private void checkExistingWindows(WindowManager wm, int screenW, int screenH) {
+        Window root = wm.rootWindow;
+        if (root == null) return;
+        inspectWindowTitle(root, screenW, screenH);
+        inspectChildren(root, screenW, screenH, 0);
+    }
+
+    private void inspectChildren(Window parent, int screenW, int screenH, int depth) {
+        if (depth > 4) return; // глубже Wine не строит, а обход должен быть дешёвым
+        List<Window> children = parent.getChildren();
+        if (children == null) return;
+        for (Window child : children) {
+            if (child == null) continue;
+            inspectWindowTitle(child, screenW, screenH);
+            inspectChildren(child, screenW, screenH, depth + 1);
+        }
+    }
+
+    /**
+     * Помечает прогон сорванным, если окно похоже на диалог ошибки.
+     * Основной критерий — заголовок, размер — только фильтр от ложных
+     * срабатываний на полноэкранных игровых окнах.
+     */
+    private void inspectWindowTitle(Window window, int screenW, int screenH) {
+        if (window == null || startupFailureTitle != null) return;
+        String title;
+        try {
+            title = window.getName();
+        } catch (Exception e) {
+            return; // окно уничтожили между вызовами
+        }
+        if (title == null || title.isEmpty()) return;
+        if (!looksLikeFailure(title)) return;
+        // Полноэкранное окно с «error» в заголовке — почти наверняка игра, не диалог.
+        int w = window.getWidth();
+        int h = window.getHeight();
+        if (screenW > 0 && screenH > 0
+                && (long) w * h > (long) screenW * screenH * DIALOG_MAX_SCREEN_RATIO) {
+            return;
+        }
+        startupFailureTitle = title;
+        Log.e(TAG, "Startup failure window detected: \"" + title + "\" (" + w + "x" + h + ")");
+    }
+
+    private static boolean looksLikeFailure(String title) {
+        String low = title.toLowerCase(Locale.ROOT);
+        for (String marker : FAILURE_TITLE_MARKERS) {
+            if (low.contains(marker)) return true;
+        }
+        return false;
+    }
+
+    /** Достаёт XServer из Activity: нужен для доступа к списку X11-окон. */
+    private XServer obtainXServer() {
+        XServerDisplayActivity act = asActivity();
+        if (act == null) return null;
+        try {
+            return act.getXServer();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * Прогон срывается без ожидания RENDER_TIMEOUT_MS. Причина попадает в JSON,
+     * чтобы потом было видно, почему кандидат отброшен.
+     */
+    private void abortIfStartupFailed(int seq) {
+        if (seq != runSeq || runFailed || !SessionState.isRunning) return;
+        if (SessionState.phase != Phase.AWAIT_RENDER) return;
+
+        // 1. окно-диалог с признаком срыва
+        String title = startupFailureTitle;
+        if (title != null) {
+            Log.e(TAG, "Launch aborted by window title: " + title);
+            failCurrentRun("игра не запустилась: \"" + title + "\"");
+            handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+            return;
+        }
+
+        // 2. страховка: живой рендер так и не подтвердился, кадров нет
+        if (renderWaitStartMs > 0
+                && liveStreak < LIVE_FPS_STREAK_REQUIRED
+                && System.currentTimeMillis() - renderWaitStartMs > EARLY_ZERO_FPS_MS) {
+            Log.e(TAG, "No frames for " + EARLY_ZERO_FPS_MS + "ms — aborting run");
+            failCurrentRun("нет кадров " + (EARLY_ZERO_FPS_MS / 1000) + "с (игра не запустилась?)");
+            handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+        }
     }
     /**
      * Таймауты ниже «поколенческие»: они запоминают номер прогона, для которого
@@ -784,6 +959,10 @@ public class AutoTuner {
     private void pollForLiveRendering() {
         handler.postDelayed(() -> {
             if (!SessionState.isRunning || SessionState.phase != Phase.AWAIT_RENDER) return;
+            if (runFailed) return;
+            // Сначала дешёвая проверка срыва: если Wine показал диалог ошибки,
+            // незачем ждать RENDER_TIMEOUT_MS.
+            abortIfStartupFailed(runSeq);
             if (runFailed) return;
             float fps = frameRating != null ? frameRating.getLastFps() : 0f;
             if (fps >= LIVE_FPS_THRESHOLD) {
