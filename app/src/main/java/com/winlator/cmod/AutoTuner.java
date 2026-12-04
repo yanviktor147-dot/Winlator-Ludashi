@@ -251,6 +251,7 @@ public class AutoTuner {
     private static volatile long processWatchStartMs;
     /** Однократная печать «процесс жив, ждём кадры». */
     private static volatile boolean processAliveLogged;
+    private static volatile boolean processWatchActive;
     /** Накопитель имён в пределах одного ответа (пишет только поток WinHandler). */
     private static final List<String> processBatch = new ArrayList<>();
     /** Слушатель списка процессов; ставится один раз и переиспользуется. */
@@ -830,6 +831,7 @@ public class AutoTuner {
         lastProcessDiag = null;
         processWatchStartMs = 0;
         processAliveLogged = false;
+        processWatchActive = false;
     }
 
     // =====================================================================
@@ -1106,6 +1108,7 @@ public class AutoTuner {
             processListener = this::onProcessInfo;
         }
         wh.setOnGetProcessInfoListener(processListener);
+        processWatchActive = true;
         Log.d(TAG, "Process watchdog armed");
         scheduleProcessPoll(seq);
     }
@@ -1134,7 +1137,28 @@ public class AutoTuner {
      * Выполняется в потоке приёма WinHandler, поэтому здесь только сбор данных;
      * все решения принимает main-поток в abortIfStartupFailed.
      */
+    /**
+     * Снимает слушатель и гасит приём. Без этого запоздавший ответ прошлого
+     * прогона мог бы поднять processSawGame уже в следующем кандидате.
+     */
+    private void stopProcessWatch() {
+        processWatchActive = false;
+        processWatchStartMs = 0;
+        WinHandler wh = obtainWinHandler();
+        if (wh == null || processListener == null) return;
+        try {
+            if (wh.getOnGetProcessInfoListener() == processListener) {
+                wh.setOnGetProcessInfoListener(null);
+                Log.d(TAG, "Process watchdog disarmed");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Cannot detach process listener: " + t);
+        }
+    }
+
     private void onProcessInfo(int index, int count, ProcessInfo info) {
+        // Запоздавший пакет прошлого прогона не должен влиять на текущий.
+        if (!processWatchActive || processWatchStartMs <= 0) return;
         if (info == null) {
             // Так WinHandler сообщает, что пакет не удалось отправить.
             Log.w(TAG, "Process list request not delivered");
@@ -1656,6 +1680,7 @@ public class AutoTuner {
         SessionState.isRunning = false;
         SessionState.phase = Phase.IDLE;
         handler.removeCallbacksAndMessages(null);
+        stopProcessWatch();
         applyValues(SessionState.baselineValues);
         Toast.makeText(appContext, "Автонастройка прервана: " + reason, Toast.LENGTH_LONG).show();
         XServerDisplayActivity act = asActivity();
@@ -1866,6 +1891,7 @@ public class AutoTuner {
     /** Ручная остановка пользователем: настройки не откатываем, но сессию закрываем. */
     public void stop() {
         clearTimers();
+        stopProcessWatch();
         SessionState.isRunning = false;
         SessionState.phase = Phase.IDLE;
     }
