@@ -19,6 +19,9 @@ import com.winlator.cmod.core.WineInfo;
 import com.winlator.cmod.fexcore.FEXCorePreset;
 import com.winlator.cmod.widget.FrameRating;
 import com.winlator.cmod.widget.TouchpadView;
+import com.winlator.cmod.winhandler.OnGetProcessInfoListener;
+import com.winlator.cmod.winhandler.ProcessInfo;
+import com.winlator.cmod.winhandler.WinHandler;
 import com.winlator.cmod.xserver.Atom;
 import com.winlator.cmod.xserver.Property;
 import com.winlator.cmod.xserver.Window;
@@ -112,6 +115,29 @@ public class AutoTuner {
      * запуска. 60с вместо 150с — экономит полторы минуты на каждом провале.
      */
     private static final long EARLY_ZERO_FPS_MS = 60000;
+    /**
+     * Детект «игра не запустилась» по списку Windows-процессов.
+     *
+     * Заголовки X11-окон на этом форке пустые (WM_NAME не выставляется), поэтому
+     * единственное прямое доказательство того, что игра реально стартовала, —
+     * список процессов от winhandler.exe. Инфраструктура Wine (services.exe,
+     * winedevice.exe, explorer.exe и т.п.) живёт всегда; появление любого процесса
+     * вне этого списка означает, что запустился exe игры.
+     */
+    private static final long PROCESS_ABSENT_TIMEOUT_MS = 60000;
+    /** Минимум успешных опросов, чтобы верить выводу «процесса игры нет». */
+    private static final int PROCESS_MIN_POLLS = 3;
+    /** Столько пустых ответов подряд = процесс игры завершился (падение при загрузке). */
+    private static final int PROCESS_EMPTY_POLLS_FATAL = 3;
+    /** Период опроса списка процессов. */
+    private static final long PROCESS_POLL_INTERVAL_MS = 1500;
+    /** Процессы инфраструктуры Wine: их наличие ничего не говорит о старте игры. */
+    private static final String[] PROCESS_INFRA_NAMES = {
+            "winhandler.exe", "wineserver", "wineboot.exe", "services.exe",
+            "winedevice.exe", "plugplay.exe", "rpcss.exe", "explorer.exe",
+            "start.exe", "svchost.exe", "tabtip.exe", "conhost.exe",
+            "cmd.exe", "rundll32.exe", "regsvr32.exe", "wineconsole.exe"
+    };
 
     // =====================================================================
     //  Состояние сессии
@@ -213,6 +239,22 @@ public class AutoTuner {
     private static volatile String startupFailureTitle;
     /** Диагностика: что реально приходит в событиях окон (для отладки детекта). */
     private static volatile String lastWindowDiag;
+    /** Успешные опросы списка процессов в текущем прогоне (0 = канал не отвечает). */
+    private static volatile int processPolls;
+    /** Подряд идущие пустые ответы (count == 0). */
+    private static volatile int processEmptyStreak;
+    /** Видели процесс игры (не инфраструктурный) — значит игра реально стартовала. */
+    private static volatile boolean processSawGame;
+    /** Последний полученный список процессов — попадает в причину срыва. */
+    private static volatile String lastProcessDiag;
+    /** Момент, от которого отсчитывается PROCESS_ABSENT_TIMEOUT_MS. */
+    private static volatile long processWatchStartMs;
+    /** Однократная печать «процесс жив, ждём кадры». */
+    private static volatile boolean processAliveLogged;
+    /** Накопитель имён в пределах одного ответа (пишет только поток WinHandler). */
+    private static final List<String> processBatch = new ArrayList<>();
+    /** Слушатель списка процессов; ставится один раз и переиспользуется. */
+    private static volatile OnGetProcessInfoListener processListener;
     /**
      * WindowManager'ы, к которым вотчдог уже подписан. Ключ слабый: когда XServer
      * пересоздаётся (новый прогон/новый контейнер), старый менеджер уходит из
@@ -782,6 +824,12 @@ public class AutoTuner {
         measureStart = 0;
         startupFailureTitle = null;
         lastWindowDiag = null;
+        processPolls = 0;
+        processEmptyStreak = 0;
+        processSawGame = false;
+        lastProcessDiag = null;
+        processWatchStartMs = 0;
+        processAliveLogged = false;
     }
 
     // =====================================================================
@@ -801,6 +849,7 @@ public class AutoTuner {
         final int seq = runSeq;
         handler.postDelayed(() -> onRenderTimeout(seq), RENDER_TIMEOUT_MS);
         startStartupWatchdog(seq);
+        startProcessWatch(seq);
         pollForLiveRendering();
     }
 
@@ -1022,6 +1071,103 @@ public class AutoTuner {
      * Прогон срывается без ожидания RENDER_TIMEOUT_MS. Причина попадает в JSON,
      * чтобы потом было видно, почему кандидат отброшен.
      */
+    // -----------------------------------------------------------------
+    //  Детект срыва по списку Windows-процессов
+    // -----------------------------------------------------------------
+    private WinHandler obtainWinHandler() {
+        XServerDisplayActivity act = asActivity();
+        if (act == null) return null;
+        try {
+            return act.getWinHandler();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * Подписывается на список процессов и запускает его опрос на время AWAIT_RENDER.
+     * Опрос прекращается сам: цикл проверяет номер прогона и фазу.
+     */
+    private void startProcessWatch(int seq) {
+        processWatchStartMs = System.currentTimeMillis();
+        processPolls = 0;
+        processEmptyStreak = 0;
+        processSawGame = false;
+        lastProcessDiag = null;
+
+        WinHandler wh = obtainWinHandler();
+        if (wh == null) {
+            Log.w(TAG, "No WinHandler — process watchdog disabled");
+            return;
+        }
+        // Переподписка безопасна: setOnGetProcessInfoListener только перезаписывает
+        // ссылку, а новый прогон обычно приходит с новым XServer/WinHandler.
+        if (processListener == null) {
+            processListener = this::onProcessInfo;
+        }
+        wh.setOnGetProcessInfoListener(processListener);
+        Log.d(TAG, "Process watchdog armed");
+        scheduleProcessPoll(seq);
+    }
+
+    private void scheduleProcessPoll(int seq) {
+        handler.postDelayed(() -> {
+            if (seq != runSeq || runFailed || !SessionState.isRunning) return;
+            if (SessionState.phase != Phase.AWAIT_RENDER) return;
+            if (processWatchStartMs <= 0) return;
+            // Дольше двух таймаутов опрашивать незачем: решение уже принято
+            // либо живым рендером, либо страховками.
+            if (System.currentTimeMillis() - processWatchStartMs > PROCESS_ABSENT_TIMEOUT_MS * 2) return;
+            WinHandler wh = obtainWinHandler();
+            if (wh == null) {
+                Log.w(TAG, "WinHandler lost — process watchdog stopped");
+                return;
+            }
+            wh.listProcesses();
+            scheduleProcessPoll(seq);
+        }, PROCESS_POLL_INTERVAL_MS);
+    }
+
+    /**
+     * Колбэк WinHandler: приходит по одному процессу за вызов, count — сколько
+     * процессов в этом ответе, index — номер текущего (с нуля).
+     * Выполняется в потоке приёма WinHandler, поэтому здесь только сбор данных;
+     * все решения принимает main-поток в abortIfStartupFailed.
+     */
+    private void onProcessInfo(int index, int count, ProcessInfo info) {
+        if (info == null) {
+            // Так WinHandler сообщает, что пакет не удалось отправить.
+            Log.w(TAG, "Process list request not delivered");
+            return;
+        }
+        if (count == 0) {
+            processPolls++;
+            processEmptyStreak++;
+            lastProcessDiag = "пусто";
+            return;
+        }
+        if (index == 0) {
+            // Начало новой партии. Считаем партию полученной здесь, а не на
+            // index == count - 1: порядок пакетов от winhandler не гарантирован,
+            // а один полученный ответ — уже доказательство, что канал работает.
+            processBatch.clear();
+            processPolls++;
+            processEmptyStreak = 0;
+        }
+        processBatch.add(info.wow64Process ? info.name + "*32" : info.name);
+        if (!isInfraProcess(info.name)) processSawGame = true;
+        lastProcessDiag = String.join(", ", processBatch);
+    }
+
+    private static boolean isInfraProcess(String name) {
+        if (name == null || name.isEmpty()) return true;
+        String n = name.trim().toLowerCase(Locale.ROOT);
+        for (String infra : PROCESS_INFRA_NAMES) {
+            if (n.equals(infra)) return true;
+        }
+        return false;
+    }
+
     private void abortIfStartupFailed(int seq) {
         if (seq != runSeq || runFailed || !SessionState.isRunning) return;
         if (SessionState.phase != Phase.AWAIT_RENDER) return;
@@ -1035,7 +1181,34 @@ public class AutoTuner {
             return;
         }
 
-        // 2. страховка: живой рендер так и не подтвердился, кадров нет
+        // 2. процессы: канал опроса работает, а процесса игры так и нет
+        if (!processSawGame && processPolls >= PROCESS_MIN_POLLS
+                && processWatchStartMs > 0
+                && System.currentTimeMillis() - processWatchStartMs > PROCESS_ABSENT_TIMEOUT_MS) {
+            String seen = lastProcessDiag != null ? lastProcessDiag : "?";
+            Log.e(TAG, "No game process for " + PROCESS_ABSENT_TIMEOUT_MS + "ms — only: " + seen);
+            failCurrentRun("игра не запустилась: Wine не создал процесс игры (видит только: " + seen + ")");
+            handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+            return;
+        }
+        // 2б. игра стартовала, но процесс исчез — падение при загрузке
+        if (processSawGame && processEmptyStreak >= PROCESS_EMPTY_POLLS_FATAL) {
+            Log.e(TAG, "Game process disappeared — aborting run");
+            failCurrentRun("процесс игры завершился во время загрузки");
+            handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+            return;
+        }
+        // 3. страховка: живой рендер так и не подтвердился, кадров нет.
+        //    Если процесс игры точно жив, не убиваем прогон на 60с: тяжёлые
+        //    движки (компиляция шейдеров) грузятся дольше. Верхнюю границу
+        //    даёт onRenderTimeout (RENDER_TIMEOUT_MS), он же и завершит прогон.
+        if (processSawGame) {
+            if (renderWaitStartMs > 0 && !processAliveLogged) {
+                processAliveLogged = true;
+                Log.d(TAG, "Game process alive, waiting for frames up to RENDER_TIMEOUT_MS");
+            }
+            return;
+        }
         if (renderWaitStartMs > 0
                 && liveStreak < LIVE_FPS_STREAK_REQUIRED
                 && System.currentTimeMillis() - renderWaitStartMs > EARLY_ZERO_FPS_MS) {
