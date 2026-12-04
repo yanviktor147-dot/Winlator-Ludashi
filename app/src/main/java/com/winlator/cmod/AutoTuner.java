@@ -19,6 +19,7 @@ import com.winlator.cmod.core.WineInfo;
 import com.winlator.cmod.fexcore.FEXCorePreset;
 import com.winlator.cmod.widget.FrameRating;
 import com.winlator.cmod.widget.TouchpadView;
+import com.winlator.cmod.xserver.Atom;
 import com.winlator.cmod.xserver.Property;
 import com.winlator.cmod.xserver.Window;
 import com.winlator.cmod.xserver.WindowManager;
@@ -210,6 +211,15 @@ public class AutoTuner {
      * volatile — единственный писатель X-поток, читатель main.
      */
     private static volatile String startupFailureTitle;
+    /** Диагностика: что реально приходит в событиях окон (для отладки детекта). */
+    private static volatile String lastWindowDiag;
+    /**
+     * WindowManager'ы, к которым вотчдог уже подписан. Ключ слабый: когда XServer
+     * пересоздаётся (новый прогон/новый контейнер), старый менеджер уходит из
+     * карты сам, а накопления слушателей на одном менеджере не происходит.
+     */
+    private static final java.util.WeakHashMap<WindowManager, Boolean> WATCHED_MANAGERS =
+            new java.util.WeakHashMap<>();
 
     // сценарий
     private static Scenario scenario;
@@ -771,6 +781,7 @@ public class AutoTuner {
         renderWaitStartMs = 0;
         measureStart = 0;
         startupFailureTitle = null;
+        lastWindowDiag = null;
     }
 
     // =====================================================================
@@ -810,9 +821,14 @@ public class AutoTuner {
 
     /**
      * Слушает изменения свойств X11-окон и запоминает заголовок с признаком
-     * срыва. Регистрируется один раз на прогон: подписка живёт в WindowManager,
-     * а он пересоздаётся вместе с XServer, поэтому залипнуть между прогонами
-     * не может.
+     * срыва.
+     *
+     * Подписка живёт в WindowManager, а он принадлежит XServer'у. Поэтому:
+     *  - слушатель регистрируется один раз на конкретный менеджер (иначе один и
+     *    тот же заголовок печатался бы столько раз, сколько раз взвели вотчдог);
+     *  - внутри слушатель НЕ захватывает seq: XServer может жить дольше одного
+     *    прогона, и тогда захваченный номер обесценил бы детект на всех
+     *    последующих прогонах. Поколение проверяется по текущим runSeq/runFailed.
      */
     private void startStartupWatchdog(int seq) {
         XServer xServer = obtainXServer();
@@ -824,25 +840,98 @@ public class AutoTuner {
         if (wm == null) return;
         final int screenW = xServer.screenInfo.width;
         final int screenH = xServer.screenInfo.height;
-        WindowManager.OnWindowModificationListener listener =
-                new WindowManager.OnWindowModificationListener() {
-            // WM_NAME у диалога может прийти до маппинга окна, поэтому слушаем
-            // оба события: изменение свойства и появление/показ окна.
-            @Override
-            public void onModifyWindowProperty(Window window, Property property) {
-                if (seq != runSeq || runFailed) return;
-                inspectWindowTitle(window, screenW, screenH);
-            }
+        boolean subscribed;
+        synchronized (WATCHED_MANAGERS) {
+            subscribed = WATCHED_MANAGERS.containsKey(wm);
+            if (!subscribed) WATCHED_MANAGERS.put(wm, Boolean.TRUE);
+        }
+        if (!subscribed) {
+            WindowManager.OnWindowModificationListener listener =
+                    new WindowManager.OnWindowModificationListener() {
+                // WM_NAME у диалога может прийти до маппинга окна, поэтому слушаем
+                // оба события: изменение свойства и появление/показ окна.
+                @Override
+                public void onModifyWindowProperty(Window window, Property property) {
+                    // Поколение берём текущее, а не захваченное при подписке.
+                    if (runFailed) return;
+                    // property.name — это int-идентификатор атома, не строка.
+                    // Сравниваем по id, чтобы не дёргать тяжёлые проверки на
+                    // каждом изменении геометрии/прав окна.
+                    if (property != null
+                            && property.name != Atom.getId("WM_NAME")
+                            && property.name != Atom.getId("WM_CLASS")) {
+                        return;
+                    }
+                    diagWindow(window, "prop");
+                    inspectWindowTitle(window, screenW, screenH);
+                }
 
-            @Override
-            public void onMapWindow(Window window) {
-                if (seq != runSeq || runFailed) return;
-                inspectWindowTitle(window, screenW, screenH);
-            }
-        };
-        wm.addOnWindowModificationListener(listener);
+                @Override
+                public void onMapWindow(Window window) {
+                    if (runFailed) return;
+                    diagWindow(window, "map");
+                    inspectWindowTitle(window, screenW, screenH);
+                }
+            };
+            wm.addOnWindowModificationListener(listener);
+        }
         // Окно-диалог могло появиться до подписки — проверяем то, что уже есть.
         checkExistingWindows(wm, screenW, screenH);
+        dumpWindowTree(wm.rootWindow, 0, screenW, screenH);
+        // Разовый дамп при старте видит только предзагрузочные окна (рабочий стол
+        // Wine, панель задач). Диалог ошибки появляется позже, поэтому снимаем
+        // дерево ещё несколько раз по таймеру — иначе в логе не будет самого
+        // интересного. Три точки: сразу после старта игры, на середине загрузки
+        // и перед срабатыванием страховки «нет кадров».
+        for (final int delay : new int[]{15000, 45000}) {
+            handler.postDelayed(() -> {
+                if (seq != runSeq || runFailed) return;
+                dumpWindowTree(wm.rootWindow, 0, screenW, screenH);
+            }, delay);
+        }
+    }
+
+    /**
+     * Разовый дамп дерева окон при старте вотчдога: печатает ВСЕ окна, включая
+     * без заголовка. Нужен только для отладки детекта — по нему видно, какое
+     * окно рисует Wine для ошибки запуска и попадает ли оно под фильтр размера.
+     */
+    private static void dumpWindowTree(Window window, int depth, int screenW, int screenH) {
+        if (window == null || depth > 4) return;
+        String title;
+        try {
+            title = window.getName();
+        } catch (Exception e) {
+            title = "?";
+        }
+        int w = window.getWidth();
+        int h = window.getHeight();
+        boolean big = screenW > 0 && screenH > 0
+                && (long) w * h > (long) screenW * screenH * DIALOG_MAX_SCREEN_RATIO;
+        Log.d(TAG, "TREE " + depth + " " + w + "x" + h
+                + " app=" + window.isApplicationWindow()
+                + " big=" + big
+                + " title=\"" + (title == null ? "" : title) + "\"");
+        for (Window child : snapshotChildren(window)) {
+            dumpWindowTree(child, depth + 1, screenW, screenH);
+        }
+    }
+
+    /**
+     * Снимок списка детей окна. X-сервер живёт в своём потоке, а обход идёт из
+     * потока вызывающего, поэтому итерация по живому ArrayList дала бы
+     * ConcurrentModificationException ровно в момент, когда Wine создаёт
+     * или удаляет окно — то есть именно в интересный нам момент срыва запуска.
+     */
+    private static List<Window> snapshotChildren(Window window) {
+        if (window == null) return Collections.emptyList();
+        try {
+            List<Window> children = window.getChildren();
+            if (children == null || children.isEmpty()) return Collections.emptyList();
+            return new ArrayList<>(children);
+        } catch (Exception e) {
+            return Collections.emptyList();
+        }
     }
 
     private void checkExistingWindows(WindowManager wm, int screenW, int screenH) {
@@ -852,11 +941,32 @@ public class AutoTuner {
         inspectChildren(root, screenW, screenH, 0);
     }
 
+    /**
+     * Диагностика детекта: показывает, какие заголовки реально приходят.
+     * Нужна, чтобы не гадать, как Wine называет окно ошибки — при отладке
+     * видно точный текст WM_NAME и размеры. В штатном прогоне пишет только
+     * непустые заголовки, чтобы не засорять лог.
+     */
+    private static void diagWindow(Window window, String source) {
+        if (window == null) return;
+        String title;
+        try {
+            title = window.getName();
+        } catch (Exception e) {
+            return;
+        }
+        if (title == null || title.isEmpty()) return;
+        String line = source + " " + window.getWidth() + "x" + window.getHeight()
+                + " app=" + window.isApplicationWindow() + " \""
+                + (title.length() > 60 ? title.substring(0, 60) : title) + "\"";
+        if (line.equals(lastWindowDiag)) return; // не спамим одинаковыми событиями
+        lastWindowDiag = line;
+        Log.d(TAG, "WIN " + line);
+    }
+
     private void inspectChildren(Window parent, int screenW, int screenH, int depth) {
         if (depth > 4) return; // глубже Wine не строит, а обход должен быть дешёвым
-        List<Window> children = parent.getChildren();
-        if (children == null) return;
-        for (Window child : children) {
+        for (Window child : snapshotChildren(parent)) {
             if (child == null) continue;
             inspectWindowTitle(child, screenW, screenH);
             inspectChildren(child, screenW, screenH, depth + 1);
