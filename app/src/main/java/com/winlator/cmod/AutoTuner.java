@@ -253,7 +253,9 @@ public class AutoTuner {
     private static volatile boolean processAliveLogged;
     private static volatile boolean processWatchActive;
     /** Накопитель имён в пределах одного ответа (пишет только поток WinHandler). */
+    /** Пакеты партии приходят из потока приёма WinHandler — под своим монитором. */
     private static final List<String> processBatch = new ArrayList<>();
+    private static final Object PROCESS_BATCH_LOCK = new Object();
     /** Слушатель списка процессов; ставится один раз и переиспользуется. */
     private static volatile OnGetProcessInfoListener processListener;
     /**
@@ -832,6 +834,7 @@ public class AutoTuner {
         processWatchStartMs = 0;
         processAliveLogged = false;
         processWatchActive = false;
+        synchronized (PROCESS_BATCH_LOCK) { processBatch.clear(); }
     }
 
     // =====================================================================
@@ -1174,13 +1177,17 @@ public class AutoTuner {
             // Начало новой партии. Считаем партию полученной здесь, а не на
             // index == count - 1: порядок пакетов от winhandler не гарантирован,
             // а один полученный ответ — уже доказательство, что канал работает.
-            processBatch.clear();
+            synchronized (PROCESS_BATCH_LOCK) { processBatch.clear(); }
             processPolls++;
             processEmptyStreak = 0;
         }
-        processBatch.add(info.wow64Process ? info.name + "*32" : info.name);
+        String diag;
+        synchronized (PROCESS_BATCH_LOCK) {
+            processBatch.add(info.wow64Process ? info.name + "*32" : info.name);
+            diag = String.join(", ", processBatch);
+        }
         if (!isInfraProcess(info.name)) processSawGame = true;
-        lastProcessDiag = String.join(", ", processBatch);
+        lastProcessDiag = diag;
     }
 
     private static boolean isInfraProcess(String name) {
