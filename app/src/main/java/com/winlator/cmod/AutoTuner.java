@@ -269,6 +269,14 @@ public class AutoTuner {
     // сценарий
     private static Scenario scenario;
 
+    // событийный (пиксельный) сценарий: шаги вида wait/key/tap/menu
+    // static — переживает recreate() так же, как и SessionState: старый экземпляр
+    // нужно уметь отменить, иначе после пересоздания Activity два сценария
+    // одновременно жали бы клавиши.
+    private static PixelScenario pixelScenario;
+    /** Идёт пиксельный сценарий (статические фазы по таймерам в это время не нужны). */
+    private static volatile boolean pixelScenarioActive;
+
     public AutoTuner(Context context, Container container, Shortcut shortcut,
                      FrameRating frameRating, TouchpadView touchpadView) {
         this(context, container, shortcut, frameRating, touchpadView, null);
@@ -306,6 +314,20 @@ public class AutoTuner {
     private void resumeAfterRecreate() {
         if (!SessionState.isRunning || SessionState.active != this) return;
         if (scenario == null) scenario = Scenario.load(SessionState.gameKey);
+
+        // Событийный сценарий после recreate() не восстанавливается: его шаги
+        // привязаны к конкретному экземпляру, а состояние сценария (какой шаг)
+        // не переносится. Поэтому просто перезапускаем его с начала — шаги
+        // идемпотентны (ждут появление нужного экрана).
+        if (pixelScenarioActive) {
+            File steps = pixelStepsFile();
+            if (steps != null) {
+                Log.d(TAG, "Restarting pixel scenario after recreate");
+                startPixelScenario(steps);
+                return;
+            }
+            pixelScenarioActive = false;
+        }
 
         if (runStarted && SessionState.phase != Phase.LAUNCHING) {
             // Прогон уже шёл: таймауты потеряны вместе со старым Handler — ставим заново
@@ -1297,9 +1319,100 @@ public class AutoTuner {
     }
 
     private void startWarmup() {
+        // Если для игры есть файл событийных шагов — он заменяет весь конвейер
+        // «прогрев -> макрос -> Esc -> загрузка мира -> прыжки -> ходьба -> поворот».
+        // Таймерные фазы при этом не запускаются вовсе.
+        File pixelsSteps = pixelStepsFile();
+        if (PixelScenario.available(pixelsSteps)) {
+            startPixelScenario(pixelsSteps);
+            return;
+        }
+
         SessionState.phase = Phase.WARMUP;
         runPhaseProgress("Прогрев " + (scenario.warmupMs / 1000) + "с…",
                 scenario.warmupMs, this::executeMacro);
+    }
+
+    // =====================================================================
+    //  Событийный (пиксельный) сценарий
+    // =====================================================================
+
+    /** Файл шагов для текущей игры: pixels-<gameKey>.txt либо pixels-default.txt. */
+    private File pixelStepsFile() {
+        File dir = new File(STATE_DIR);
+        File perGame = new File(dir, "pixels-" + SessionState.gameKey + ".txt");
+        if (perGame.isFile() && perGame.length() > 0) return perGame;
+        File generic = new File(dir, "pixels-default.txt");
+        if (generic.isFile() && generic.length() > 0) return generic;
+        return null;
+    }
+
+    private void startPixelScenario(File stepsFile) {
+        // Предыдущий экземпляр (если остался от старой Activity) гасим: два
+        // сценария одновременно жали бы клавиши. Шаги идемпотентны, поэтому
+        // перезапуск с начала безопасен.
+        if (pixelScenario != null) {
+            Log.d(TAG, "Cancelling previous pixel scenario instance");
+            pixelScenario.cancel();
+            pixelScenario = null;
+        }
+        SessionState.phase = Phase.SCENARIO;
+        pixelScenarioActive = true;
+        updateStatus("Сценарий по событиям экрана…", -1f);
+        Log.d(TAG, "Pixel scenario from " + stepsFile.getAbsolutePath());
+
+        PixelScenario.Host host = new PixelScenario.Host() {
+            @Override public int getScreenWidth() {
+                XServer xs = obtainXServer();
+                return xs != null ? xs.screenInfo.width : 0;
+            }
+            @Override public int getScreenHeight() {
+                XServer xs = obtainXServer();
+                return xs != null ? xs.screenInfo.height : 0;
+            }
+            @Override public android.view.SurfaceView getRenderSurface() {
+                XServerDisplayActivity act = asActivity();
+                return act != null ? act.getXServerView() : null;
+            }
+            @Override public void injectKey(int keyCode, long holdMs) {
+                XServerDisplayActivity act = asActivity();
+                if (act != null) act.tunerKeyHold(keyCode, holdMs);
+            }
+            @Override public void injectTapAt(float nx, float ny) {
+                XServer xs = obtainXServer();
+                if (xs == null || touchpadView == null) return;
+                int x = (int) (nx * xs.screenInfo.width);
+                int y = (int) (ny * xs.screenInfo.height);
+                touchpadView.injectTapAtXServer(x, y, 80);
+            }
+            @Override public float currentFps() {
+                return frameRating != null ? frameRating.getLastFps() : 0f;
+            }
+            @Override public boolean isSessionRunning() {
+                // Только «свой» экземпляр AutoTuner: после recreate() старый
+                // сценарий должен сам прекратиться, иначе он продолжил бы жать
+                // клавиши через уже уничтоженную Activity.
+                return SessionState.isRunning && SessionState.active == AutoTuner.this;
+            }
+        };
+
+        pixelScenario = new PixelScenario(host, PixelScenario.load(stepsFile),
+                (ok, message) -> onPixelScenarioDone(ok, message));
+        pixelScenario.start();
+    }
+
+    private void onPixelScenarioDone(boolean ok, String message) {
+        pixelScenarioActive = false;
+        pixelScenario = null;
+        if (!SessionState.isRunning) return;
+        if (!ok) {
+            Log.w(TAG, "Pixel scenario failed: " + message);
+            failCurrentRun("сценарий: " + message);
+            handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+            return;
+        }
+        Log.d(TAG, "Pixel scenario done — starting measurement");
+        startMeasurement();
     }
 
     /**
@@ -1687,6 +1800,7 @@ public class AutoTuner {
         SessionState.isRunning = false;
         SessionState.phase = Phase.IDLE;
         handler.removeCallbacksAndMessages(null);
+        cancelPixelScenario();
         stopProcessWatch();
         applyValues(SessionState.baselineValues);
         Toast.makeText(appContext, "Автонастройка прервана: " + reason, Toast.LENGTH_LONG).show();
@@ -1892,12 +2006,26 @@ public class AutoTuner {
     // =====================================================================
 
     public void clearTimers() {
+        // Только этот Handler. Пиксельный сценарий живёт на своём и НЕ гасится
+        // здесь: clearTimers() вызывается и при пересоздании Activity (onDestroy),
+        // а тогда сценарий должен быть перезапущен, а не потерян. Явная отмена —
+        // в cancelPixelScenario() (stop/abort).
         handler.removeCallbacksAndMessages(null);
+    }
+
+    /** Полная отмена событийного сценария (пользовательская остановка, авария). */
+    private void cancelPixelScenario() {
+        if (pixelScenario != null) {
+            pixelScenario.cancel();
+            pixelScenario = null;
+        }
+        pixelScenarioActive = false;
     }
 
     /** Ручная остановка пользователем: настройки не откатываем, но сессию закрываем. */
     public void stop() {
         clearTimers();
+        cancelPixelScenario();
         stopProcessWatch();
         SessionState.isRunning = false;
         SessionState.phase = Phase.IDLE;
@@ -1910,5 +2038,10 @@ public class AutoTuner {
         SessionState.plan = new ArrayList<>();
         SessionState.results = new ArrayList<>();
         SessionState.index = 0;
+        if (pixelScenario != null) {
+            pixelScenario.cancel();
+            pixelScenario = null;
+        }
+        pixelScenarioActive = false;
     }
 }
