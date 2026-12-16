@@ -1337,11 +1337,28 @@ public class AutoTuner {
     //  Событийный (пиксельный) сценарий
     // =====================================================================
 
-    /** Файл шагов для текущей игры: pixels-<gameKey>.txt либо pixels-default.txt. */
+    /**
+     * Файл шагов для текущей игры. Порядок поиска:
+     *   1) pixels-<gameKey>.txt          (например pixels-Crysis3-2.txt)
+     *   2) pixels-<имя ярлыка>.txt       (например pixels-Crysis3.txt)
+     *   3) pixels-default.txt            (общий — применять осознанно!)
+     *
+     * Сценарии конкретной игры проверяются раньше общего: иначе один и тот же
+     * набор маркеров применялся бы ко всем играм и ломал их запуск.
+     */
     private File pixelStepsFile() {
         File dir = new File(STATE_DIR);
         File perGame = new File(dir, "pixels-" + SessionState.gameKey + ".txt");
         if (perGame.isFile() && perGame.length() > 0) return perGame;
+
+        if (shortcut != null && shortcut.name != null && !shortcut.name.isEmpty()) {
+            File byName = new File(dir, "pixels-" + shortcut.name + ".txt");
+            if (byName.isFile() && byName.length() > 0) return byName;
+            File byNameLower = new File(dir, "pixels-"
+                    + shortcut.name.toLowerCase(Locale.ROOT) + ".txt");
+            if (byNameLower.isFile() && byNameLower.length() > 0) return byNameLower;
+        }
+
         File generic = new File(dir, "pixels-default.txt");
         if (generic.isFile() && generic.length() > 0) return generic;
         return null;
