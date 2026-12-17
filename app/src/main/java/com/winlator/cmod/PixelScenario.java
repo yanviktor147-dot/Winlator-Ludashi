@@ -81,6 +81,10 @@ public final class PixelScenario {
         public boolean askOnFail = false;
         /** keyuntil: пауза между попытками нажатия, мс. */
         public long intervalMs = 1500;
+        /** motion: сколько подряд замеров должны показать движение. */
+        public int streak = 1;
+        /** не падать, если условие не выполнилось — идти дальше. */
+        public boolean optional = false;
     }
 
     public static boolean available(File f) {
@@ -146,6 +150,8 @@ public final class PixelScenario {
                     case "manual": s.manual = !(v.equals("0") || v.equalsIgnoreCase("false")); break;
                     case "askonfail": s.askOnFail = !(v.equals("0") || v.equalsIgnoreCase("false")); break;
                     case "interval": s.intervalMs = parseLong(v, s.intervalMs); break;
+                    case "streak": s.streak = parseInt(v, s.streak); break;
+                    case "optional": s.optional = !(v.equals("0") || v.equalsIgnoreCase("false")); break;
                     default: break;
                 }
                 continue;
@@ -411,6 +417,15 @@ public final class PixelScenario {
                         startAskStep(s);
                         return;
                     }
+                    if (s.optional) {
+                        // Шаг необязательный: этого экрана может вообще не быть
+                        // (например, экран яркости показывается не всегда).
+                        // Тогда просто идём дальше, а не рушим весь прогон.
+                        Log.d(TAG, "STEP " + index + ": экрана нет — шаг необязательный, идём дальше");
+                        index++;
+                        nextStep();
+                        return;
+                    }
                     finish(false, "таймаут на шаге " + index + " (" + s.op + ")");
                     return;
                 }
@@ -627,12 +642,21 @@ public final class PixelScenario {
 
         pollTask = new Runnable() {
             private int[] prev = null;
+            /** Сколько замеров подряд показали движение (для streak). */
+            private int hits = 0;
 
             @Override
             public void run() {
                 if (finished || mySeq != seq) return;
                 if (!host.isSessionRunning()) { finish(false, "сессия остановлена"); return; }
                 if (System.currentTimeMillis() - stepStartMs > s.timeoutMs) {
+                    if (s.optional) {
+                        Log.w(TAG, "STEP " + index
+                                + " motion: таймаут, но шаг необязательный — идём дальше");
+                        index++;
+                        nextStep();
+                        return;
+                    }
                     finish(false, "таймаут motion на шаге " + index
                             + " (картинка не меняется — управление так и не получено)");
                     return;
@@ -662,11 +686,23 @@ public final class PixelScenario {
                     Log.d(TAG, "STEP " + index + " motion=" + String.format(Locale.US, "%.3f", ratio)
                             + " need=" + s.motionMin + " -> "
                             + (ratio >= s.motionMin ? "OK" : "wait"));
+                    // Одного совпадения мало: короткий всплеск движения бывает и
+                    // на загрузочных экранах (анимация, курсор, дым). Требуем
+                    // несколько подряд — тогда это точно живой геймплей.
                     if (ratio >= s.motionMin) {
-                        index++; nextStep();
+                        hits++;
+                        if (hits >= Math.max(1, s.streak)) {
+                            Log.d(TAG, "STEP " + index + " motion: подтверждено "
+                                    + hits + " раз(а) подряд");
+                            index++;
+                            nextStep();
+                            return;
+                        }
                     } else {
-                        prev = px;
-                        handler.postDelayed(this, 700);
+                        hits = 0;
+                    }
+                    prev = px;
+                    handler.postDelayed(this, 700);
                     }
                 });
             }
