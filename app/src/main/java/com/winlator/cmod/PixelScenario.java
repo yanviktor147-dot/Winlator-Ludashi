@@ -238,6 +238,17 @@ public final class PixelScenario {
         float[] loadLearnedTap(String key);
         /** Сохранить координату, указанную игроком. */
         void saveLearnedTap(String key, float nx, float ny);
+        /**
+         * Прямоугольник ИГРОВОГО окна в координатах экрана X-сервера:
+         * {x, y, w, h}. null — окно ещё не найдено.
+         *
+         * Зачем: игра может открыться не на весь экран (Crysis 2 при первом
+         * запуске — 1024x768 внутри 1280x800). Тогда доли «от всего экрана»
+         * указывают не туда. Зоны в сценарии считаются от ОКНА ИГРЫ, а не от
+         * всего X-экрана — и переживают как letterbox, так и изменение
+         * разрешения контейнера.
+         */
+        int[] gameWindowRect();
     }
 
     private final Host host;
@@ -816,27 +827,59 @@ public final class PixelScenario {
     }
 
     /**
-     * Пересчитывает зону из долей экрана игры в пиксели SurfaceView с учётом
-     * aspect-fit (та же математика, что в ViewTransformation).
+     * Геометрия пересчёта «доли игрового окна -> пиксели SurfaceView».
+     *
+     * Раньше доли считались от ВСЕГО экрана X-сервера. Это ломалось, когда
+     * игра открывается окном (Crysis 2 при первом запуске — 1024x768 внутри
+     * 1280x800): координаты уезжали. Теперь базой служит прямоугольник
+     * игрового окна, взятый у X-сервера В РАНТАЙМЕ, а если его нет — экран
+     * целиком (прежнее поведение).
+     *
+     * Возвращает {viewW, viewH, offX, offY} в пикселях SurfaceView либо null.
      */
-    private Rect toSurfaceRect(SurfaceView sv, float nx0, float ny0, float nx1, float ny1) {
+    private int[] geometry(SurfaceView sv) {
         if (sv == null) return null;
         int outerW = sv.getWidth();
         int outerH = sv.getHeight();
+        if (outerW <= 0 || outerH <= 0) return null;
         int innerW = host.getScreenWidth();
         int innerH = host.getScreenHeight();
-        if (outerW <= 0 || outerH <= 0 || innerW <= 0 || innerH <= 0) return null;
-
+        if (innerW <= 0 || innerH <= 0) return null;
         float aspect = Math.min((float) outerW / innerW, (float) outerH / innerH);
         int viewW = (int) Math.ceil(innerW * aspect);
         int viewH = (int) Math.ceil(innerH * aspect);
         int offX = (int) ((outerW - innerW * aspect) * 0.5f);
         int offY = (int) ((outerH - innerH * aspect) * 0.5f);
+        int[] g = new int[]{viewW, viewH, offX, offY};
+        // Если известно окно игры — переводим его прямо в пиксели вьюхи.
+        int[] wr = host.gameWindowRect();
+        if (wr != null && wr[2] > 0 && wr[3] > 0) {
+            g[0] = (int) Math.ceil(wr[2] * aspect);
+            g[1] = (int) Math.ceil(wr[3] * aspect);
+            g[2] = offX + (int) (wr[0] * aspect);
+            g[3] = offY + (int) (wr[1] * aspect);
+        }
+        return g;
+    }
 
+    /**
+     * Пересчитывает зону из долей ИГРОВОГО ОКНА в пиксели SurfaceView
+     * с учётом aspect-fit (та же математика, что в ViewTransformation).
+     */
+    private Rect toSurfaceRect(SurfaceView sv, float nx0, float ny0, float nx1, float ny1) {
+        int[] g = geometry(sv);
+        if (g == null) return null;
+        int viewW = g[0], viewH = g[1], offX = g[2], offY = g[3];
+        if (viewW <= 0 || viewH <= 0) return null;
         int x0 = offX + (int) (nx0 * viewW);
         int y0 = offY + (int) (ny0 * viewH);
         int x1 = offX + (int) (nx1 * viewW);
         int y1 = offY + (int) (ny1 * viewH);
+        int maxW = sv.getWidth(), maxH = sv.getHeight();
+        x0 = Math.max(0, Math.min(maxW - 1, x0));
+        y0 = Math.max(0, Math.min(maxH - 1, y0));
+        x1 = Math.max(0, Math.min(maxW, x1));
+        y1 = Math.max(0, Math.min(maxH, y1));
         if (x1 <= x0) x1 = x0 + 1;
         if (y1 <= y0) y1 = y0 + 1;
         return new Rect(x0, y0, x1, y1);
