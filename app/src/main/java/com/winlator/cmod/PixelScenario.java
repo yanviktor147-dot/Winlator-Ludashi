@@ -71,6 +71,14 @@ public final class PixelScenario {
         public int probeKey = 0;
         /** motion: сколько держать пробу, мс. */
         public long probeHoldMs = 600;
+        /** ask: ключ, под которым хранится выученная координата тапа. */
+        public String key = "";
+        /** ask: подсказка игроку, что именно нажать. */
+        public String prompt = "";
+        /** ask: считать тап подтверждением (по умолчанию — да). */
+        public boolean manual = true;
+        /** wait: при таймауте не падать, а спросить игрока (ручной режим). */
+        public boolean askOnFail = false;
     }
 
     public static boolean available(File f) {
@@ -96,9 +104,19 @@ public final class PixelScenario {
     }
 
     private static Step parseLine(String line) {
+        // prompt="текст с пробелами" вынимаем ДО разбиения по пробелам,
+        // иначе подсказка игроку обрежется по первому слову.
+        String quotedPrompt = null;
+        int pIdx = line.indexOf("prompt=\"");
+        if (pIdx >= 0) {
+            int start = pIdx + "prompt=\"".length();
+            int end = line.indexOf('"', start);
+            if (end > start) quotedPrompt = line.substring(start, end);
+        }
         String[] parts = line.split("\\s+");
         Step s = new Step();
         s.op = parts[0].toLowerCase(Locale.ROOT);
+        if (quotedPrompt != null) s.prompt = quotedPrompt;
         for (int i = 1; i < parts.length; i++) {
             String p = parts[i];
             int eq = p.indexOf('=');
@@ -116,6 +134,10 @@ public final class PixelScenario {
                     case "motion": s.motionMin = parseFloat(v, s.motionMin); break;
                     case "probe": s.probeKey = keyCodeOf(v); break;
                     case "probehold": s.probeHoldMs = parseLong(v, s.probeHoldMs); break;
+                    case "key": s.key = v; break;
+                    case "prompt": s.prompt = v; break;
+                    case "manual": s.manual = !(v.equals("0") || v.equalsIgnoreCase("false")); break;
+                    case "askonfail": s.askOnFail = !(v.equals("0") || v.equalsIgnoreCase("false")); break;
                     default: break;
                 }
                 continue;
@@ -197,6 +219,25 @@ public final class PixelScenario {
         void injectTapAt(float nx, float ny);
         float currentFps();
         boolean isSessionRunning();
+        /**
+         * Ручной режим: показать надпись «нажмите на кнопку» и слушать тап
+         * игрока. Когда игрок тапнет — Activity вызывает
+         * PixelScenario.onManualTap(nx, ny).
+         *
+         * Нужен для игр, где автонастройка не может найти кнопку по цвету:
+         * диалоги «видеокарта не соответствует», «продолжить?», выбор
+         * прохождения, лицензионные окна и т.п.
+         */
+        void requestManualTap(String prompt);
+        /** Снять ручной режим (сессия остановлена либо тап уже получен). */
+        void cancelManualTap();
+        /**
+         * Запомненная игроком координата для шага (null = ещё не обучали).
+         * Возвращает {nx, ny} в долях экрана игры.
+         */
+        float[] loadLearnedTap(String key);
+        /** Сохранить координату, указанную игроком. */
+        void saveLearnedTap(String key, float nx, float ny);
     }
 
     private final Host host;
@@ -292,6 +333,12 @@ public final class PixelScenario {
             case "menu":
                 startMenuStep(s);
                 return;
+            case "ask":
+                startAskStep(s);
+                return;
+            case "waitorask":
+                scheduleWaitOrAsk(s);
+                return;
 
             default:
                 Log.w(TAG, "unknown op: " + s.op);
@@ -333,6 +380,15 @@ public final class PixelScenario {
                 if (System.currentTimeMillis() - stepStartMs > s.timeoutMs) {
                     Log.w(TAG, "STEP " + index + " " + s.op + " TIMEOUT (color="
                             + Integer.toHexString(s.color) + ")");
+                    if (s.askOnFail) {
+                        // Это тот самый «запасной вариант»: экран незнакомый,
+                        // сами кнопку не нашли — просим игрока показать её.
+                        // Координата запомнится, и в следующий раз всё пройдёт
+                        // само.
+                        Log.d(TAG, "STEP " + index + ": переходим в ручной режим (askOnFail)");
+                        startAskStep(s);
+                        return;
+                    }
                     finish(false, "таймаут на шаге " + index + " (" + s.op + ")");
                     return;
                 }
@@ -374,6 +430,91 @@ public final class PixelScenario {
                 float fps = host.currentFps();
                 if (fps >= s.fpsMin) { index++; nextStep(); }
                 else handler.postDelayed(this, 500);
+            }
+        };
+        handler.post(pollTask);
+    }
+
+    // ------------------------------------------------------------------
+    //  waitorask: ждём маркер, не дождались — спросим игрока
+    // ------------------------------------------------------------------
+    /**
+     * Гибридный шаг: сначала пытается найти кнопку ВТОРОГО шанса — вдруг
+     * экран незнакомый (новая игра, обновление, другой язык), но структура
+     * похожа: ищем цвет в зоне и, если нашли, тапаем по центру найденного
+     * пятна. Если не нашли — переходим в ручной режим (ask).
+     *
+     * Это и есть «полная автономность с запасным вариантом»: на знакомых
+     * экранах человек не нужен, на незнакомых — один тап, и дальше снова
+     * автоматически.
+     *
+     * Параметры: zone / color / tol / min — как у wait.
+     *             key — под каким именем запомнить координату.
+     *             prompt — что сказать игроку.
+     *             timeout — сколько ждать авто-поиск перед тем как спросить.
+     */
+    private void scheduleWaitOrAsk(final Step s) {
+        final int mySeq = seq;
+        final String tapKey = (s.key != null && !s.key.isEmpty())
+                ? s.key : ("waitorask" + index);
+        // 1. Уже обучали этот экран? — тапаем по выученной координате.
+        float[] learned = host.loadLearnedTap(tapKey);
+        if (learned != null && learned[0] >= 0f && learned[0] <= 1f
+                && learned[1] >= 0f && learned[1] <= 1f) {
+            Log.d(TAG, "STEP " + index + " waitorask key=" + tapKey
+                    + " — выучено, тап " + learned[0] + "," + learned[1]);
+            host.injectTapAt(learned[0], learned[1]);
+            handler.postDelayed(() -> { index++; nextStep(); }, 600);
+            return;
+        }
+        if (s.zone == null || s.color == 0) {
+            // Нечего искать — сразу спрашиваем.
+            startAskStep(s);
+            return;
+        }
+        final float[] z = parseZone(s.zone);
+        if (z == null) { startAskStep(s); return; }
+        final long searchDeadline = System.currentTimeMillis() + Math.max(5000L, s.timeoutMs);
+        pollTask = new Runnable() {
+            @Override
+            public void run() {
+                if (finished || mySeq != seq) return;
+                if (!host.isSessionRunning()) { finish(false, "сессия остановлена"); return; }
+                final SurfaceView sv = host.getRenderSurface();
+                final Rect rect = toSurfaceRect(sv, z[0], z[1], z[2], z[3]);
+                if (rect == null) { handler.postDelayed(this, 500); return; }
+                ScreenSampler.sample(sv, rect, (px, w, h) -> {
+                    if (finished || mySeq != seq) return;
+                    // Куда именно жать: не в центр зоны (кнопка может стоять где
+                    // угодно), а в центроид найденного пятна.
+                    float[] cen = ScreenSampler.centroidOf(px, w, h, s.color, s.tol,
+                            Math.max(4, s.min / 2), 2);
+                    if (cen != null) {
+                        // Пиксели снимка -> пиксели вьюхи -> доли экрана игры.
+                        float[] mapped = surfaceToGameFractions(sv,
+                                rect.left + cen[0], rect.top + cen[1]);
+                        if (mapped != null) {
+                            float nx = Math.max(0f, Math.min(1f, mapped[0]));
+                            float ny = Math.max(0f, Math.min(1f, mapped[1]));
+                            Log.d(TAG, "STEP " + index + " waitorask: нашли пятно,"
+                                    + " центр " + nx + "," + ny + " — тап по кнопке");
+                            // Запоминаем: в следующий раз этот экран пройдём
+                            // без поиска и без человека.
+                            host.saveLearnedTap(tapKey, nx, ny);
+                            host.injectTapAt(nx, ny);
+                            handler.postDelayed(() -> { index++; nextStep(); }, 600);
+                            return;
+                        }
+                    }
+                    if (System.currentTimeMillis() > searchDeadline) {
+                        Log.d(TAG, "STEP " + index
+                                + " waitorask: авто-поиск не дал результата —"
+                                + " переходим в ручной режим");
+                        startAskStep(s);
+                        return;
+                    }
+                    handler.postDelayed(pollTask, 700);
+                });
             }
         };
         handler.post(pollTask);
@@ -541,8 +682,127 @@ public final class PixelScenario {
     }
 
     // ------------------------------------------------------------------
+    //  Ручное обучение: «спросить игрока, куда нажать»
+    // ------------------------------------------------------------------
+    /**
+     * Шаг ask — единственный, который РАЗРЕШЕНО делать человеку.
+     *
+     * Зачем: в играх полно окон, которые невозможно предсказать по цвету —
+     * «ваша видеокарта не соответствует требованиям, всё равно продолжить?»,
+     * выбор прохождения (обучение/кампания), лицензионные соглашения,
+     * лаунчеры, окна с несколькими кнопками «Да»/«Нет». Полная автоматика
+     * здесь невозможна в принципе.
+     *
+     * Как работает:
+     *  1. Если игрок УЖЕ показывал координату для этого ключа (файл
+     *     выученных тапов) — просто тапаем туда. Вмешательства нет.
+     *  2. Иначе показываем крупную надпись и слушаем тап по экрану.
+     *  3. Тап игрока записывается в файл и сразу же используется как
+     *     обычный `tap`, после чего сценарий идёт дальше сам.
+     *
+     * То есть человек участвует ровно один раз на каждый незнакомый экран,
+     * а на следующих прогонах (и на следующих запусках этой игры) всё
+     * происходит автоматически.
+     */
+    private void startAskStep(final Step s) {
+        final String tapKey = (s.key != null && !s.key.isEmpty())
+                ? s.key
+                : ("ask" + index);
+        // 1. Есть выученная координата — использовать её, не спрашивая.
+        float[] learned = host.loadLearnedTap(tapKey);
+        if (learned != null) {
+            Log.d(TAG, "STEP " + index + " ask key=" + tapKey
+                    + " — выучено ранее, тап " + learned[0] + "," + learned[1]);
+            // Защита: координата из старого файла могла быть для другого
+            // разрешения — но она в долях экрана, поэтому валидна.
+            if (learned[0] >= 0f && learned[0] <= 1f && learned[1] >= 0f && learned[1] <= 1f) {
+                host.injectTapAt(learned[0], learned[1]);
+                handler.postDelayed(() -> { index++; nextStep(); }, 600);
+                return;
+            }
+        }
+        // 2. Спрашиваем игрока.
+        String prompt = (s.prompt != null && !s.prompt.isEmpty())
+                ? s.prompt
+                : "Нажмите на кнопку, которая ведёт дальше";
+        Log.d(TAG, "STEP " + index + " ask key=" + tapKey + " — ручной режим: " + prompt);
+        awaitingManualTap = true;
+        manualTapConsumed = false;
+        manualTapKey = tapKey;
+        host.requestManualTap(prompt);
+        // 3. Ожидание тапа (Activity позовёт onManualTap).
+        final long deadline = System.currentTimeMillis() + Math.max(30000L, s.timeoutMs);
+        pollTask = new Runnable() {
+            @Override
+            public void run() {
+                if (finished) return;
+                if (!host.isSessionRunning()) { finish(false, "сессия остановлена"); return; }
+                if (manualTapConsumed && manualTapNx >= 0f) {
+                    awaitingManualTap = false;
+                    host.cancelManualTap();
+                    Log.d(TAG, "STEP " + index + " ask — получен тап "
+                            + manualTapNx + "," + manualTapNy + ", сохраняю как " + tapKey);
+                    host.saveLearnedTap(tapKey, manualTapNx, manualTapNy);
+                    manualTapNx = -1f;
+                    manualTapNy = -1f;
+                    index++;
+                    nextStep();
+                    return;
+                }
+                if (System.currentTimeMillis() > deadline) {
+                    awaitingManualTap = false;
+                    host.cancelManualTap();
+                    finish(false, "не дождались тапа игрока на шаге " + index);
+                    return;
+                }
+                handler.postDelayed(this, 250);
+            }
+        };
+        handler.post(pollTask);
+    }
+    /** Разделяемое с Activity состояние ручного режима. */
+    private boolean awaitingManualTap = false;
+    private boolean manualTapConsumed = false;
+    private String manualTapKey = null;
+    private float manualTapNx = -1f;
+    private float manualTapNy = -1f;
+    /**
+     * Activity вызывает это, когда игрок тапнул по экрану в ручном режиме.
+     * Координаты — доли экрана игры (0..1).
+     */
+    public void onManualTap(float nx, float ny) {
+        if (!awaitingManualTap) return;
+        Log.d(TAG, "onManualTap " + nx + "," + ny + " (key=" + manualTapKey + ")");
+        manualTapNx = nx;
+        manualTapNy = ny;
+        manualTapConsumed = true;
+    }
+    public boolean isAwaitingManualTap() { return awaitingManualTap; }
+
+    // ------------------------------------------------------------------
     //  Геометрия: доли экрана игры -> пиксели SurfaceView (aspect-fit)
     // ------------------------------------------------------------------
+    /**
+     * Обратный пересчёт: пиксель SurfaceView -> доли экрана игры (0..1).
+     * Нужен, чтобы тапнуть в найденный на экране объект: сначала находим его
+     * центроид в пикселях снимка, потом переводим в доли — и уже они уходят
+     * в injectTapAt (он принимает доли, а не пиксели).
+     */
+    private float[] surfaceToGameFractions(SurfaceView sv, float pxX, float pxY) {
+        if (sv == null) return null;
+        int outerW = sv.getWidth();
+        int outerH = sv.getHeight();
+        int innerW = host.getScreenWidth();
+        int innerH = host.getScreenHeight();
+        if (outerW <= 0 || outerH <= 0 || innerW <= 0 || innerH <= 0) return null;
+        float aspect = Math.min((float) outerW / innerW, (float) outerH / innerH);
+        int viewW = (int) Math.ceil(innerW * aspect);
+        int viewH = (int) Math.ceil(innerH * aspect);
+        int offX = (int) ((outerW - innerW * aspect) * 0.5f);
+        int offY = (int) ((outerH - innerH * aspect) * 0.5f);
+        if (viewW <= 0 || viewH <= 0) return null;
+        return new float[]{(pxX - offX) / viewW, (pxY - offY) / viewH};
+    }
 
     private float[] parseZone(String z) {
         String[] p = z.split(",");
