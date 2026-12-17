@@ -79,6 +79,8 @@ public final class PixelScenario {
         public boolean manual = true;
         /** wait: при таймауте не падать, а спросить игрока (ручной режим). */
         public boolean askOnFail = false;
+        /** keyuntil: пауза между попытками нажатия, мс. */
+        public long intervalMs = 1500;
     }
 
     public static boolean available(File f) {
@@ -143,6 +145,7 @@ public final class PixelScenario {
                         break;
                     case "manual": s.manual = !(v.equals("0") || v.equalsIgnoreCase("false")); break;
                     case "askonfail": s.askOnFail = !(v.equals("0") || v.equalsIgnoreCase("false")); break;
+                    case "interval": s.intervalMs = parseLong(v, s.intervalMs); break;
                     default: break;
                 }
                 continue;
@@ -355,6 +358,9 @@ public final class PixelScenario {
             case "waitorask":
                 scheduleWaitOrAsk(s);
                 return;
+            case "keyuntil":
+                scheduleKeyUntil(s);
+                return;
 
             default:
                 Log.w(TAG, "unknown op: " + s.op);
@@ -446,6 +452,68 @@ public final class PixelScenario {
                 float fps = host.currentFps();
                 if (fps >= s.fpsMin) { index++; nextStep(); }
                 else handler.postDelayed(this, 500);
+            }
+        };
+        handler.post(pollTask);
+    }
+
+    // ------------------------------------------------------------------
+    //  keyuntil: жать клавишу, пока экран не сменится
+    // ------------------------------------------------------------------
+    /**
+     * Шаг «нажать и убедиться, что экран отреагировал».
+     *
+     * Зачем: первое нажатие часто ТЕРЯЕТСЯ — экран ещё догружается, окно
+     * не получило фокус, игра гасит ввод во время заставки. Сценарий же
+     * жал клавишу ровно один раз и шёл дальше, хотя экран не изменился
+     * (по логу Crysis 2: ENTER отправлен, а «НАЖМИТЕ ENTER» осталось).
+     *
+     * Здесь жмём повторно, пока маркер (zone / color) не исчезнет либо
+     * не выйдет таймаут. Это делает проход устойчивым к «съеденному» вводу.
+     *
+     * Параметры: key=ENTER hold=100 interval=1500
+     *             zone/color/tol/min — маркер экрана, который должен уйти
+     *             timeout — общий лимит ожидания
+     */
+    private void scheduleKeyUntil(final Step s) {
+        final int mySeq = seq;
+        final float[] z = s.zone != null ? parseZone(s.zone) : null;
+        final boolean hasMarker = (z != null && s.color != 0);
+        final long deadline = System.currentTimeMillis() + Math.max(10000L, s.timeoutMs);
+        final long interval = Math.max(300L, s.intervalMs);
+        pollTask = new Runnable() {
+            @Override
+            public void run() {
+                if (finished || mySeq != seq) return;
+                if (!host.isSessionRunning()) { finish(false, "сессия остановлена"); return; }
+                if (!hasMarker) {
+                    // Маркера нет — просто нажать и выйти.
+                    host.injectKey(s.keyCode, s.holdMs);
+                    handler.postDelayed(() -> { index++; nextStep(); }, Math.max(60, s.holdMs + 200));
+                    return;
+                }
+                SurfaceView sv = host.getRenderSurface();
+                Rect rect = toSurfaceRect(sv, z[0], z[1], z[2], z[3]);
+                if (rect == null) { handler.postDelayed(this, 400); return; }
+                ScreenSampler.sample(sv, rect, (px, w, h) -> {
+                    if (finished || mySeq != seq) return;
+                    int found = ScreenSampler.countNear(px, w, h, s.color, s.tol, 2);
+                    boolean stillThere = found >= s.min;
+                    Log.d(TAG, "STEP " + index + " keyuntil found=" + found
+                            + " need=" + s.min + " -> " + (stillThere ? "жать ещё" : "экран сменился"));
+                    if (!stillThere) {
+                        index++;
+                        nextStep();
+                        return;
+                    }
+                    if (System.currentTimeMillis() > deadline) {
+                        Log.w(TAG, "STEP " + index + " keyuntil: экран не сменился за отведённое время");
+                        finish(false, "экран не реагирует на клавишу (шаг " + index + ")");
+                        return;
+                    }
+                    host.injectKey(s.keyCode, s.holdMs);
+                    handler.postDelayed(pollTask, interval);
+                });
             }
         };
         handler.post(pollTask);
