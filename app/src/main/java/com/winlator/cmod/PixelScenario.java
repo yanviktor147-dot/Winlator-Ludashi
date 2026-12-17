@@ -65,6 +65,12 @@ public final class PixelScenario {
         public float rowRatio = 0.10f;  // для menu: ожидаемый шаг строк (доля высоты)
         public float fpsMin = 15f;
         public String text = "";
+        /** motion: доля изменившихся пикселей (0..1), при которой считаем «картинка живая». */
+        public float motionMin = 0.05f;
+        /** motion: ключ-проба (W) — нажать и проверить, что картинка отреагировала. */
+        public int probeKey = 0;
+        /** motion: сколько держать пробу, мс. */
+        public long probeHoldMs = 600;
     }
 
     public static boolean available(File f) {
@@ -107,6 +113,9 @@ public final class PixelScenario {
                     case "timeout": s.timeoutMs = parseLong(v, s.timeoutMs); break;
                     case "rows": s.rowRatio = parseFloat(v, s.rowRatio); break;
                     case "hold": s.holdMs = parseLong(v, s.holdMs); break;
+                    case "motion": s.motionMin = parseFloat(v, s.motionMin); break;
+                    case "probe": s.probeKey = keyCodeOf(v); break;
+                    case "probehold": s.probeHoldMs = parseLong(v, s.probeHoldMs); break;
                     default: break;
                 }
                 continue;
@@ -276,6 +285,10 @@ public final class PixelScenario {
                 scheduleWaitFps(s);
                 return;
 
+            case "motion":
+                scheduleMotion(s);
+                return;
+
             case "menu":
                 startMenuStep(s);
                 return;
@@ -361,6 +374,76 @@ public final class PixelScenario {
                 float fps = host.currentFps();
                 if (fps >= s.fpsMin) { index++; nextStep(); }
                 else handler.postDelayed(this, 500);
+            }
+        };
+        handler.post(pollTask);
+    }
+
+    // ------------------------------------------------------------------
+    //  «Картинка живая» = игрок получил управление
+    // ------------------------------------------------------------------
+
+    /**
+     * Ждёт, пока картинка начнёт МЕНЯТЬСЯ (признак того, что загрузка
+     * закончилась и игрок реально получил управление).
+     *
+     * Если задан probe (например probe=W), то перед каждым сравнением
+     * коротко нажимается клавиша: это прямая проверка «ввод работает».
+     * Без пробы шаг просто ищет движение (камера, анимация, дым).
+     *
+     * zone по умолчанию — центр экрана 0.25..0.75: там игровой мир, и туда
+     * не попадает HUD-счётчик FPS слева сверху (он меняется всегда и давал
+     * бы ложное «движение»).
+     */
+    private void scheduleMotion(final Step s) {
+        final int mySeq = seq;
+        final float[] z = s.zone != null ? parseZone(s.zone)
+                : new float[]{0.25f, 0.25f, 0.75f, 0.75f};
+
+        pollTask = new Runnable() {
+            private int[] prev = null;
+
+            @Override
+            public void run() {
+                if (finished || mySeq != seq) return;
+                if (!host.isSessionRunning()) { finish(false, "сессия остановлена"); return; }
+                if (System.currentTimeMillis() - stepStartMs > s.timeoutMs) {
+                    finish(false, "таймаут motion на шаге " + index
+                            + " (картинка не меняется — управление так и не получено)");
+                    return;
+                }
+
+                SurfaceView sv = host.getRenderSurface();
+                Rect rect = toSurfaceRect(sv, z[0], z[1], z[2], z[3]);
+                if (rect == null) { handler.postDelayed(this, 500); return; }
+
+                // Проба вводом: короткое нажатие перед сравнением.
+                if (s.probeKey != 0) {
+                    host.injectKey(s.probeKey, s.probeHoldMs);
+                }
+
+                ScreenSampler.sample(sv, rect, (px, w, h) -> {
+                    if (finished || mySeq != seq) return;
+                    if (px == null) { handler.postDelayed(this, 400); return; }
+
+                    if (prev == null) {
+                        prev = px;
+                        handler.postDelayed(this, s.probeKey != 0
+                                ? s.probeHoldMs + 400 : 600);
+                        return;
+                    }
+
+                    float ratio = ScreenSampler.motionRatio(prev, px, px.length, 40, 4);
+                    Log.d(TAG, "STEP " + index + " motion=" + String.format(Locale.US, "%.3f", ratio)
+                            + " need=" + s.motionMin + " -> "
+                            + (ratio >= s.motionMin ? "OK" : "wait"));
+                    if (ratio >= s.motionMin) {
+                        index++; nextStep();
+                    } else {
+                        prev = px;
+                        handler.postDelayed(this, 700);
+                    }
+                });
             }
         };
         handler.post(pollTask);
