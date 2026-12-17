@@ -74,7 +74,7 @@ public class AutoTuner {
     private static final long DEFAULT_ROTATE_MS      = 20000;
     private static final int  DEFAULT_JUMP_COUNT     = 5;
     private static final long DEFAULT_JUMP_INTERVAL  = 3000;
-    private static final long DEFAULT_MEASURE_MS     = 15000;
+    private static final long DEFAULT_MEASURE_MS     = 25000;
     private static final long SAMPLE_INTERVAL_MS     = 500;
     /** Как часто обновлять прогресс фазы в статус-строке. */
     private static final long PHASE_TICK_MS         = 500;
@@ -277,6 +277,14 @@ public class AutoTuner {
     /** Идёт пиксельный сценарий (статические фазы по таймерам в это время не нужны). */
     private static volatile boolean pixelScenarioActive;
 
+    /** Комбинированный кандидат уже добавлен в план (защита от дублей). */
+    private static boolean combinationAdded;
+
+    /** Нагрузка во время замера: поворот + прыжки + шаги (см. startMeasureLoad). */
+    private static volatile boolean measureLoadActive;
+    private static int measureLoadStep;
+    private static final long MEASURE_LOAD_INTERVAL_MS = 4000;
+
     public AutoTuner(Context context, Container container, Shortcut shortcut,
                      FrameRating frameRating, TouchpadView touchpadView) {
         this(context, container, shortcut, frameRating, touchpadView, null);
@@ -387,6 +395,9 @@ public class AutoTuner {
         }
 
         ensureStateDir();
+        combinationAdded = false;
+        measureLoadActive = false;
+        measureLoadStep = 0;
         SessionState.isRunning = true;
         SessionState.phase = Phase.LAUNCHING;
         SessionState.plan = new ArrayList<>();
@@ -465,7 +476,9 @@ public class AutoTuner {
         } else {
             axes.add("box64");
         }
-        axes.add("screen");
+        // Разрешение по умолчанию НЕ перебираем: пользователь просил оставить
+        // 1280x800. Флаг autotuner_axis_screen=true включает ось обратно.
+        if (readFlag("autotuner_axis_screen", false)) axes.add("screen");
         if (protonOptions().size() > 1) axes.add("proton");
         if (dxvkOptions().size() > 1 && readFlag("autotuner_axis_dxvk", false)) axes.add("dxvk");
         if (!envPresets().isEmpty() && readFlag("autotuner_axis_env", false)) axes.add("env");
@@ -1428,8 +1441,21 @@ public class AutoTuner {
             handler.postDelayed(this::applyCandidateAndLaunch, 3000);
             return;
         }
-        Log.d(TAG, "Pixel scenario done — starting measurement");
-        startMeasurement();
+        // Сценарий довёл до игры, но замерять сразу нельзя: картинка статична
+        // (стоим в начале уровня), FPS в покое ничего не говорит о нагрузке.
+        // Поэтому дальше — как в прежнем конвейере: пауза на стабилизацию и
+        // создание нагрузки (прыжки -> ходьба -> поворот), и только потом замер.
+        Log.d(TAG, "Pixel scenario done — stabilization then load phases");
+        startPostScenarioLoad();
+    }
+
+    /** Пауза после входа в игру: дать шейдерам/потокам устаканиться. */
+    private static final long SETTLE_AFTER_ENTRY_MS = 5000;
+
+    private void startPostScenarioLoad() {
+        SessionState.phase = Phase.SCENARIO;
+        runPhaseProgress("Стабилизация " + (SETTLE_AFTER_ENTRY_MS / 1000) + "с…",
+                SETTLE_AFTER_ENTRY_MS, this::doJumps);
     }
 
     /**
@@ -1585,7 +1611,45 @@ public class AutoTuner {
 
         if (frameRating != null) frameRating.startTunerDisplay();
 
+        // Замер без движения бессмыслен: статичная картинка даёт «покойный» FPS,
+        // одинаковый для всех кандидатов. Поэтому во время замера держим нагрузку:
+        // постоянный поворот обзора + периодические прыжки + короткие шаги вперёд.
+        startMeasureLoad();
+
         handler.post(this::tickMeasurement);
+    }
+
+    // =====================================================================
+    //  Нагрузка во время замера
+    // =====================================================================
+
+    /** Поворот обзора идёт всё время замера: tunerRotate сам себя останавливает. */
+    private void startMeasureLoad() {
+        XServerDisplayActivity act = asActivity();
+        if (act == null) return;
+        measureLoadActive = true;
+        act.tunerRotate(scenario.measureMs);
+        handler.postDelayed(this::measureLoadTick, MEASURE_LOAD_INTERVAL_MS);
+    }
+
+    /** Периодические прыжки и шаги: картинка всё время меняется. */
+    private void measureLoadTick() {
+        if (!measureLoadActive) return;
+        if (!SessionState.isRunning || SessionState.phase != Phase.MEASURE) return;
+        XServerDisplayActivity act = asActivity();
+        if (act == null) return;
+
+        measureLoadStep++;
+        // Каждые 4 с — прыжок, каждый второй — короткий шаг вперёд.
+        act.tunerKeyHold(KeyEvent.KEYCODE_SPACE, 150);
+        if (measureLoadStep % 2 == 0) {
+            act.tunerKeyHold(KeyEvent.KEYCODE_W, 1200);
+        }
+        handler.postDelayed(this::measureLoadTick, MEASURE_LOAD_INTERVAL_MS);
+    }
+
+    private void stopMeasureLoad() {
+        measureLoadActive = false;
     }
 
     /**
@@ -1622,6 +1686,7 @@ public class AutoTuner {
     }
 
     private void finishMeasurement() {
+        stopMeasureLoad();
         Candidate c = SessionState.plan.get(SessionState.index);
         RunResult r = new RunResult(c.id, c.label, new LinkedHashMap<>(c.values));
 
@@ -1663,6 +1728,7 @@ public class AutoTuner {
     private void failCurrentRun(String reason) {
         if (runFailed) return; // второй таймаут по тому же прогону игнорируем
         if (SessionState.index >= SessionState.plan.size()) return;
+        stopMeasureLoad();
         runFailed = true;
         Candidate c = SessionState.plan.get(SessionState.index);
         RunResult r = new RunResult(c.id, c.label, new LinkedHashMap<>(c.values));
@@ -1681,9 +1747,13 @@ public class AutoTuner {
      * берём лучшее значение по каждой оси и проверяем одну сборку из них.
      */
     private void maybeAddConfirmationCandidates() {
+        // Комбинация добавляется РОВНО ОДИН РАЗ. Раньше здесь была эвристика по
+        // размеру плана (>= activeAxes()*4+3), но план растёт медленнее порога,
+        // и combined/combined_confirm дописывались после каждого прогона —
+        // отсюда 4 дубля и 10-12 «тестов» вместо 7.
+        if (combinationAdded) return;
         // добавляем только один раз, когда пройдены все изолированные прогоны
         if (SessionState.results.size() < SessionState.plan.size()) return;
-        if (SessionState.plan.size() >= activeAxes().size() * 4 + 3) return; // уже добавляли
 
         RunResult baseline = baselineResult();
         if (baseline == null || !baseline.valid()) {
@@ -1724,6 +1794,7 @@ public class AutoTuner {
             return;
         }
 
+        combinationAdded = true;
         Candidate combined = new Candidate("combined", "Комбинация лидеров", best);
         SessionState.plan.add(combined);
         // и один повтор для проверки стабильности
