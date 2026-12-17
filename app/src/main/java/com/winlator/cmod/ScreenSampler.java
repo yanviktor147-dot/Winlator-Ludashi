@@ -162,6 +162,32 @@ public final class ScreenSampler {
         return out;
     }
 
+    /**
+     * Доля изменившихся пикселей между двумя снимками одного региона (0..1).
+     *
+     * Нужна для ответа на вопрос «картинка живая?»: на загрузочном экране /
+     * в статичном меню кадр не меняется, в игре — меняется постоянно.
+     * Порог «изменился» задаётся суммой модулей разниц каналов: так шум
+     * кодека и лёгкое дрожание не считаются движением.
+     */
+    public static float motionRatio(int[] a, int[] b, int count, int threshold, int stride) {
+        if (a == null || b == null || count <= 0) return 0f;
+        final int n = Math.min(Math.min(a.length, b.length), count);
+        final int step = Math.max(1, stride);
+        int changed = 0;
+        int total = 0;
+        for (int i = 0; i < n; i += step) {
+            int p = a[i];
+            int q = b[i];
+            int dr = Math.abs(((p >> 16) & 0xFF) - ((q >> 16) & 0xFF));
+            int dg = Math.abs(((p >> 8) & 0xFF) - ((q >> 8) & 0xFF));
+            int db = Math.abs((p & 0xFF) - (q & 0xFF));
+            if (dr + dg + db >= threshold) changed++;
+            total++;
+        }
+        return total > 0 ? (float) changed / total : 0f;
+    }
+
     /** Средняя (и максимальная) яркость региона — грубая проверка «экран не чёрный». */
     public static int averageLuma(int[] pixels, int w, int h, int stride) {
         if (pixels == null || w <= 0 || h <= 0) return 0;
