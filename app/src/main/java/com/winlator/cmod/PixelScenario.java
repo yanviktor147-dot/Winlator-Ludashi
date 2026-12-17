@@ -135,7 +135,12 @@ public final class PixelScenario {
                     case "probe": s.probeKey = keyCodeOf(v); break;
                     case "probehold": s.probeHoldMs = parseLong(v, s.probeHoldMs); break;
                     case "key": s.key = v; break;
-                    case "prompt": s.prompt = v; break;
+                    case "prompt":
+                        // Значение в кавычках уже вынуто целиком (см. quotedPrompt):
+                        // здесь может быть только обрезок вроде '"Нажмите' —
+                        // его игнорируем, иначе подсказка теряет остаток текста.
+                        if (quotedPrompt == null) s.prompt = v;
+                        break;
                     case "manual": s.manual = !(v.equals("0") || v.equalsIgnoreCase("false")); break;
                     case "askonfail": s.askOnFail = !(v.equals("0") || v.equalsIgnoreCase("false")); break;
                     default: break;
