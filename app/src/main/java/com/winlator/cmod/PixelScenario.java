@@ -96,6 +96,13 @@ public final class PixelScenario {
          * stable=2..3 отсекает такие кадры.
          */
         public int stable = 1;
+        /** waitloop: альтернативный маркер (например, титульный экран). */
+        public String altZone = null;
+        public int altColor = 0;
+        public int altTol = 45;
+        public int altMin = 30;
+        /** waitloop: что жать, если видим альтернативный экран. */
+        public int altKey = 0;
     }
 
     public static boolean available(File f) {
@@ -164,6 +171,11 @@ public final class PixelScenario {
                     case "streak": s.streak = parseInt(v, s.streak); break;
                     case "optional": s.optional = !(v.equals("0") || v.equalsIgnoreCase("false")); break;
                     case "stable": s.stable = parseInt(v, s.stable); break;
+                    case "altzone": s.altZone = v; break;
+                    case "altcolor": s.altColor = parseColor(v); break;
+                    case "alttol": s.altTol = parseInt(v, s.altTol); break;
+                    case "altmin": s.altMin = parseInt(v, s.altMin); break;
+                    case "altkey": s.altKey = keyCodeOf(v); break;
                     default: break;
                 }
                 continue;
@@ -379,6 +391,9 @@ public final class PixelScenario {
             case "keyuntil":
                 scheduleKeyUntil(s);
                 return;
+            case "waitloop":
+                scheduleWaitLoop(s);
+                return;
 
             default:
                 Log.w(TAG, "unknown op: " + s.op);
@@ -502,6 +517,88 @@ public final class PixelScenario {
                 float fps = host.currentFps();
                 if (fps >= s.fpsMin) { index++; nextStep(); }
                 else handler.postDelayed(this, 500);
+            }
+        };
+        handler.post(pollTask);
+    }
+
+    // ------------------------------------------------------------------
+    //  waitloop: ждём нужный экран, но если видим «откат» — жмём клавишу
+    // ------------------------------------------------------------------
+    /**
+     * Шаг для «упрямых» экранов, куда игра возвращается сама.
+     *
+     * По опыту Crysis 2: после экрана яркости игра может вернуться на
+     * титульный экран («НАЖМИТЕ ENTER, ЧТОБЫ НАЧАТЬ»). Если сценарий в этот
+     * момент ждёт экран входа (wait), он ждёт вечно — маркера нет.
+     *
+     * Здесь: видим альтернативный маркер (altzone/altcolor) — жмём altkey
+     * (обычно ENTER) и продолжаем ждать основной маркер. Это делает проход
+     * устойчивым к возвратам на титул — в том числе после сворачивания игры.
+     */
+    private void scheduleWaitLoop(final Step s) {
+        final int mySeq = seq;
+        final float[] z = s.zone != null ? parseZone(s.zone) : null;
+        final float[] az = s.altZone != null ? parseZone(s.altZone) : null;
+        if (z == null || s.color == 0) { index++; nextStep(); return; }
+        final long deadline = System.currentTimeMillis() + Math.max(10000L, s.timeoutMs);
+        pollTask = new Runnable() {
+            /** Сколько раз подряд увидели основной маркер (stable). */
+            private int hits = 0;
+            @Override
+            public void run() {
+                if (finished || mySeq != seq) return;
+                if (!host.isSessionRunning()) { finish(false, "сессия остановлена"); return; }
+                if (System.currentTimeMillis() > deadline) {
+                    Log.w(TAG, "STEP " + index + " waitloop: не дождались нужного экрана");
+                    if (s.optional) { index++; nextStep(); return; }
+                    finish(false, "waitloop: не дождались экрана на шаге " + index);
+                    return;
+                }
+                final SurfaceView sv = host.getRenderSurface();
+                // Сначала проверяем альтернативный (откат на титул).
+                if (az != null && s.altColor != 0) {
+                    Rect alt = toSurfaceRect(sv, az[0], az[1], az[2], az[3]);
+                    if (alt != null) {
+                        ScreenSampler.sample(sv, alt, (apx, aw, ah) -> {
+                            if (finished || mySeq != seq) return;
+                            int aFound = ScreenSampler.countNear(apx, aw, ah, s.altColor, s.altTol, 2);
+                            if (aFound >= s.altMin) {
+                                // Вернулись на титул — жмём клавишу и остаёмся ждать.
+                                Log.d(TAG, "STEP " + index + " waitloop: откат на титул ("
+                                        + aFound + "), жмём клавишу " + s.altKey);
+                                hits = 0;
+                                if (s.altKey != 0) host.injectKey(s.altKey, s.holdMs);
+                                handler.postDelayed(pollTask, 1800);
+                                return;
+                            }
+                            pollMain(sv, z);
+                        });
+                        return;
+                    }
+                }
+                pollMain(sv, z);
+            }
+            private void pollMain(SurfaceView sv, float[] zz) {
+                Rect rect = toSurfaceRect(sv, zz[0], zz[1], zz[2], zz[3]);
+                if (rect == null) { handler.postDelayed(pollTask, 500); return; }
+                ScreenSampler.sample(sv, rect, (px, w, h) -> {
+                    if (finished || mySeq != seq) return;
+                    int found = ScreenSampler.countNear(px, w, h, s.color, s.tol, 2);
+                    if (found >= s.min) {
+                        hits++;
+                        if (hits >= Math.max(1, s.stable)) {
+                            Log.d(TAG, "STEP " + index + " waitloop: нужный экран (" + found + ")");
+                            index++;
+                            nextStep();
+                            return;
+                        }
+                        Log.d(TAG, "STEP " + index + " waitloop: подтверждение (" + hits + "/" + s.stable + ")");
+                    } else {
+                        hits = 0;
+                    }
+                    handler.postDelayed(pollTask, 700);
+                });
             }
         };
         handler.post(pollTask);
