@@ -170,6 +170,38 @@ public final class ScreenSampler {
      * Порог «изменился» задаётся суммой модулей разниц каналов: так шум
      * кодека и лёгкое дрожание не считаются движением.
      */
+    /**
+     * Центроид пятна цвета color в регионе.
+     * Возвращает {cx, cy} в пикселях региона или null, если пятна нет
+     * (меньше minPixels). Нужно, чтобы тапнуть по НАЙДЕННОЙ кнопке, а не по
+     * центру заранее заданной зоны: кнопка может быть в любом месте зоны,
+     * а в разных играх — вообще в разных местах экрана.
+     */
+    public static float[] centroidOf(int[] pixels, int w, int h, int color, int tol,
+                                     int minPixels, int stride) {
+        if (pixels == null || w <= 0 || h <= 0) return null;
+        final int step = Math.max(1, stride);
+        final int tr = (color >> 16) & 0xFF;
+        final int tg = (color >> 8) & 0xFF;
+        final int tb = color & 0xFF;
+        long sx = 0, sy = 0;
+        int cnt = 0;
+        for (int y = 0; y < h; y += step) {
+            int row = y * w;
+            for (int x = 0; x < w; x += step) {
+                int p = pixels[row + x];
+                if (Math.abs(((p >> 16) & 0xFF) - tr) > tol) continue;
+                if (Math.abs(((p >> 8) & 0xFF) - tg) > tol) continue;
+                if (Math.abs((p & 0xFF) - tb) > tol) continue;
+                sx += x;
+                sy += y;
+                cnt++;
+            }
+        }
+        if (cnt < minPixels) return null;
+        return new float[]{sx / (float) cnt, sy / (float) cnt};
+    }
+
     public static float motionRatio(int[] a, int[] b, int count, int threshold, int stride) {
         if (a == null || b == null || count <= 0) return 0f;
         final int n = Math.min(Math.min(a.length, b.length), count);
