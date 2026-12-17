@@ -214,6 +214,18 @@ public class AutoTuner {
         if (pixelScenario != null) pixelScenario.onManualTap(nx, ny);
     }
 
+    /**
+     * Прямоугольник игрового окна {x, y, w, h} в координатах X-сервера.
+     * Публичный статический вариант — нужен Activity, чтобы перевести тап
+     * игрока (в пикселях X) в доли ОКНА ИГРЫ, а не всего экрана.
+     */
+    public static int[] currentGameWindowRectPublic() {
+        if (SessionState.active != null) {
+            return SessionState.active.currentGameWindowRect();
+        }
+        return null;
+    }
+
     // =====================================================================
     //  Зависимости
     // =====================================================================
@@ -1041,6 +1053,91 @@ public class AutoTuner {
         }
     }
 
+    // =====================================================================
+    //  Геометрия игрового окна (для зон сценария)
+    //
+    //  Игра может открыться НЕ на весь экран: Crysis 2 при первом запуске
+    //  рисует 1024x768 внутри X-экрана 1280x800. Если зоны считать от
+    //  всего экрана, координаты уезжают — и тап попадает мимо кнопки.
+    //  Поэтому берём прямоугольник самого крупного прикладного окна
+    //  из X-сервера В РАНТАЙМЕ: когда игра растянется на весь экран,
+    //  зоны автоматически пересчитаются.
+    // =====================================================================
+    /**
+     * Прямоугольник игрового окна в координатах X-сервера: {x, y, w, h}.
+     * null — окно ещё не найдено (тогда сценарий считает доли от экрана).
+     */
+    private int[] currentGameWindowRect() {
+        // Кэш на 1 с: обход дерева окон из потока сценария (он дёргает этот
+        // метод каждые 700 мс) — лишняя нагрузка на X-сервер, а геометрия
+        // окна так часто не меняется.
+        long now = System.currentTimeMillis();
+        if (gameWindowCache != null && now - gameWindowCacheAt < 1000L) {
+            return gameWindowCache;
+        }
+        XServer xs = obtainXServer();
+        if (xs == null) return null;
+        WindowManager wm = xs.windowManager;
+        if (wm == null || wm.rootWindow == null) return null;
+        int screenW = xs.screenInfo.width;
+        int screenH = xs.screenInfo.height;
+        int[] best = null;
+        try {
+            best = findLargestAppWindow(wm.rootWindow, screenW, screenH, 0);
+        } catch (Throwable t) {
+            return null;
+        }
+        if (best != null) {
+            if (gameWindowCache == null || gameWindowCache[2] != best[2]
+                    || gameWindowCache[3] != best[3] || gameWindowCache[0] != best[0]
+                    || gameWindowCache[1] != best[1]) {
+                Log.d(TAG, "Game window rect: " + best[0] + "," + best[1]
+                        + " " + best[2] + "x" + best[3]
+                        + " (screen " + screenW + "x" + screenH + ")");
+            }
+            gameWindowCache = best;
+            gameWindowCacheAt = now;
+        }
+        return best;
+    }
+    private static int[] gameWindowCache;
+    private static long gameWindowCacheAt;
+    private int[] findLargestAppWindow(Window window, int screenW, int screenH, int depth) {
+        if (window == null || depth > 4) return null;
+        int[] best = null;
+        long bestArea = 0;
+        for (Window child : snapshotChildren(window)) {
+            if (child == null) continue;
+            int w = child.getWidth();
+            int h = child.getHeight();
+            boolean app = false;
+            try {
+                app = child.isApplicationWindow();
+            } catch (Throwable ignored) { }
+            // Прикладное окно, достаточно большое (мелкие — панели/диалоги).
+            if (app && w > 0 && h > 0
+                    && (long) w * h >= (long) screenW * screenH * 0.05f
+                    && (long) w * h > bestArea) {
+                int rx = 0, ry = 0;
+                try {
+                    rx = child.getRootX();
+                    ry = child.getRootY();
+                } catch (Throwable ignored) { }
+                best = new int[]{rx, ry, w, h};
+                bestArea = (long) w * h;
+            }
+            int[] deeper = findLargestAppWindow(child, screenW, screenH, depth + 1);
+            if (deeper != null) {
+                long area = (long) deeper[2] * deeper[3];
+                if (area > bestArea) {
+                    best = deeper;
+                    bestArea = area;
+                }
+            }
+        }
+        return best;
+    }
+
     private void checkExistingWindows(WindowManager wm, int screenW, int screenH) {
         Window root = wm.rootWindow;
         if (root == null) return;
@@ -1429,8 +1526,15 @@ public class AutoTuner {
             @Override public void injectTapAt(float nx, float ny) {
                 XServer xs = obtainXServer();
                 if (xs == null || touchpadView == null) return;
-                int x = (int) (nx * xs.screenInfo.width);
-                int y = (int) (ny * xs.screenInfo.height);
+                // Доли считаются от ИГРОВОГО ОКНА, а не от всего X-экрана:
+                // иначе на окне 1024x768 в 1280x800 тап уедет.
+                int[] wr = currentGameWindowRect();
+                int baseX = 0, baseY = 0, baseW = xs.screenInfo.width, baseH = xs.screenInfo.height;
+                if (wr != null && wr[2] > 0 && wr[3] > 0) {
+                    baseX = wr[0]; baseY = wr[1]; baseW = wr[2]; baseH = wr[3];
+                }
+                int x = baseX + (int) (nx * baseW);
+                int y = baseY + (int) (ny * baseH);
                 touchpadView.injectTapAtXServer(x, y, 80);
             }
             @Override public float currentFps() {
@@ -1459,6 +1563,9 @@ public class AutoTuner {
             }
             @Override public void saveLearnedTap(String key, float nx, float ny) {
                 writeLearnedTap(key, nx, ny);
+            }
+            @Override public int[] gameWindowRect() {
+                return currentGameWindowRect();
             }
         };
         pixelScenario = new PixelScenario(host, PixelScenario.load(stepsFile),
