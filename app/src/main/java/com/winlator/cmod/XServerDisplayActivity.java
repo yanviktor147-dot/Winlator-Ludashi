@@ -1897,8 +1897,15 @@ public void setManualTapPrompt(String prompt) {
             int sw = (xServer != null) ? xServer.screenInfo.width : 0;
             int sh = (xServer != null) ? xServer.screenInfo.height : 0;
             if (sw <= 0 || sh <= 0) return;
-            float nx = Math.max(0f, Math.min(1f, x / (float) sw));
-            float ny = Math.max(0f, Math.min(1f, y / (float) sh));
+            // Доли считаем от ИГРОВОГО ОКНА (оно может быть меньше экрана:
+            // Crysis 2 при первом запуске — 1024x768 внутри 1280x800).
+            int bx = 0, by = 0, bw = sw, bh = sh;
+            int[] wr = AutoTuner.currentGameWindowRectPublic();
+            if (wr != null && wr[2] > 0 && wr[3] > 0) {
+                bx = wr[0]; by = wr[1]; bw = wr[2]; bh = wr[3];
+            }
+            float nx = Math.max(0f, Math.min(1f, (x - bx) / (float) bw));
+            float ny = Math.max(0f, Math.min(1f, (y - by) / (float) bh));
             Log.d("AutoTuner", "Manual tap: " + x + "," + y + " -> " + nx + "," + ny);
             AutoTuner.onManualTap(nx, ny);
             Toast.makeText(XServerDisplayActivity.this,
