@@ -206,6 +206,14 @@ public class AutoTuner {
 
     public static boolean isRunning() { return SessionState.isRunning; }
 
+    /**
+     * Игрок тапнул по экрану в ручном режиме (Activity поймала тап).
+     * Пробрасываем в текущий сценарий; координаты — доли экрана игры.
+     */
+    public static void onManualTap(float nx, float ny) {
+        if (pixelScenario != null) pixelScenario.onManualTap(nx, ny);
+    }
+
     // =====================================================================
     //  Зависимости
     // =====================================================================
@@ -1434,13 +1442,99 @@ public class AutoTuner {
                 // клавиши через уже уничтоженную Activity.
                 return SessionState.isRunning && SessionState.active == AutoTuner.this;
             }
+            @Override public void requestManualTap(String prompt) {
+                XServerDisplayActivity act = asActivity();
+                if (act == null) return;
+                // Крупная надпись + явный режим ожидания тапа. Игрок должен
+                // понимать, что от него хотят: «нажмите на кнопку Да».
+                act.showTunerBanner("👆 " + prompt, 30000);
+                act.setManualTapPrompt(prompt);
+            }
+            @Override public void cancelManualTap() {
+                XServerDisplayActivity act = asActivity();
+                if (act != null) act.clearManualTapPrompt();
+            }
+            @Override public float[] loadLearnedTap(String key) {
+                return readLearnedTap(key);
+            }
+            @Override public void saveLearnedTap(String key, float nx, float ny) {
+                writeLearnedTap(key, nx, ny);
+            }
         };
-
         pixelScenario = new PixelScenario(host, PixelScenario.load(stepsFile),
                 (ok, message) -> onPixelScenarioDone(ok, message));
         pixelScenario.start();
     }
 
+    // =====================================================================
+    //  Выученные тапы (ручной режим обучения кнопкам)
+    //
+    //  Файл learned-<gameKey>.txt, строки вида:  key=nx,ny
+    //  Координаты — в ДОЛЯХ экрана игры, поэтому переживают смену
+    //  разрешения контейнера и переносятся на следующие прогоны.
+    // =====================================================================
+    private File learnedTapsFile() {
+        ensureStateDir();
+        return new File(STATE_DIR, "learned-" + SessionState.gameKey + ".txt");
+    }
+    /** Прочитать выученную координату. null — ещё не обучали. */
+    private float[] readLearnedTap(String key) {
+        if (key == null || key.isEmpty()) return null;
+        File f = learnedTapsFile();
+        if (!f.isFile()) return null;
+        try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                line = line.trim();
+                if (line.isEmpty() || line.startsWith("#")) continue;
+                int eq = line.indexOf('=');
+                if (eq <= 0) continue;
+                if (!line.substring(0, eq).trim().equals(key)) continue;
+                String[] xy = line.substring(eq + 1).split(",");
+                if (xy.length != 2) continue;
+                float nx = Float.parseFloat(xy[0].trim());
+                float ny = Float.parseFloat(xy[1].trim());
+                Log.d(TAG, "Learned tap " + key + " = " + nx + "," + ny);
+                return new float[]{nx, ny};
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "readLearnedTap failed: " + t);
+        }
+        return null;
+    }
+    /** Записать (или обновить) выученную координату. */
+    private void writeLearnedTap(String key, float nx, float ny) {
+        if (key == null || key.isEmpty()) return;
+        File f = learnedTapsFile();
+        // перечитываем и перезаписываем целиком — так проще обновлять
+        StringBuilder sb = new StringBuilder();
+        sb.append("# AutoTuner: выученные кнопки для ").append(SessionState.gameKey).append('\n');
+        sb.append("# формат: key=nx,ny   (доли экрана игры 0..1)\n");
+        boolean replaced = false;
+        if (f.isFile()) {
+            try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    String t = line.trim();
+                    if (t.isEmpty() || t.startsWith("#")) continue;
+                    int eq = t.indexOf('=');
+                    if (eq > 0 && t.substring(0, eq).trim().equals(key)) {
+                        sb.append(key).append('=').append(nx).append(',').append(ny).append('\n');
+                        replaced = true;
+                    } else {
+                        sb.append(t).append('\n');
+                    }
+                }
+            } catch (Throwable ignored) { }
+        }
+        if (!replaced) sb.append(key).append('=').append(nx).append(',').append(ny).append('\n');
+        try (FileWriter w = new FileWriter(f, false)) {
+            w.write(sb.toString());
+            Log.d(TAG, "Learned tap saved: " + key + "=" + nx + "," + ny + " -> " + f.getName());
+        } catch (Throwable t) {
+            Log.e(TAG, "writeLearnedTap failed", t);
+        }
+    }
     private void onPixelScenarioDone(boolean ok, String message) {
         pixelScenarioActive = false;
         pixelScenario = null;
