@@ -85,6 +85,17 @@ public final class PixelScenario {
         public int streak = 1;
         /** не падать, если условие не выполнилось — идти дальше. */
         public boolean optional = false;
+        /**
+         * Сколько ОПРОСОВ ПОДРЯД маркер должен держаться (по умолчанию 1).
+         *
+         * Зачем: на переходах экран бывает полностью белым (заставка, вспышка,
+         * смена сцены). Одиночный белый кадр удовлетворяет условию «белых
+         * пикселей >= min» — и сценарий «узнаёт» экран, которого нет.
+         * По логу Crysis 2: STEP 7 wait found=17940 (вся зона белая) -> OK,
+         * хотя на самом деле шёл переход, и вылез ложный ручной режим.
+         * stable=2..3 отсекает такие кадры.
+         */
+        public int stable = 1;
     }
 
     public static boolean available(File f) {
@@ -152,6 +163,7 @@ public final class PixelScenario {
                     case "interval": s.intervalMs = parseLong(v, s.intervalMs); break;
                     case "streak": s.streak = parseInt(v, s.streak); break;
                     case "optional": s.optional = !(v.equals("0") || v.equalsIgnoreCase("false")); break;
+                    case "stable": s.stable = parseInt(v, s.stable); break;
                     default: break;
                 }
                 continue;
@@ -400,6 +412,8 @@ public final class PixelScenario {
         }
 
         pollTask = new Runnable() {
+            /** Сколько опросов подряд маркер держится (для stable). */
+            private int hits = 0;
             @Override
             public void run() {
                 if (finished || mySeq != seq) return;
@@ -440,13 +454,34 @@ public final class PixelScenario {
                     if (finished || mySeq != seq) return;
                     int found = ScreenSampler.countNear(px, w, h, s.color, s.tol, 2);
                     boolean hit = found >= s.min;
-                    Log.d(TAG, "STEP " + index + " " + s.op + " found=" + found
-                            + " need=" + s.min + " -> " + (hit ? "OK" : "wait"));
                     if (hit == want) {
-                        index++; nextStep();
+                        if (want) {
+                            // Для wait требуем стабильности: одиночный белый кадр
+                            // перехода не должен считаться «нужным экраном».
+                            hits++;
+                            if (hits >= Math.max(1, s.stable)) {
+                                Log.d(TAG, "STEP " + index + " " + s.op + " found=" + found
+                                        + " need=" + s.min + " -> OK (держался " + hits + ")");
+                                index++;
+                                nextStep();
+                                return;
+                            }
+                            Log.d(TAG, "STEP " + index + " " + s.op + " found=" + found
+                                    + " need=" + s.min + " -> OK, ждём подтверждения ("
+                                    + hits + "/" + s.stable + ")");
+                        } else {
+                            Log.d(TAG, "STEP " + index + " " + s.op + " found=" + found
+                                    + " need=" + s.min + " -> OK");
+                            index++;
+                            nextStep();
+                            return;
+                        }
                     } else {
-                        handler.postDelayed(pollTask, 700);
+                        hits = 0;
+                        Log.d(TAG, "STEP " + index + " " + s.op + " found=" + found
+                                + " need=" + s.min + " -> wait");
                     }
+                    handler.postDelayed(pollTask, 700);
                 });
             }
         };
