@@ -1825,6 +1825,51 @@ private void createAutoTunerOverlay(FrameLayout rootView) {
 
     createTunerPrompt(rootView);
     createTunerStatusView(rootView);
+    createTunerBanner(rootView);
+}
+
+// --- AutoTuner: крупный баннер по центру (старт замера / результат) ---
+private android.widget.TextView tunerBanner;
+private final Runnable tunerBannerHide = () -> {
+    if (tunerBanner != null) tunerBanner.setVisibility(View.GONE);
+};
+
+private void createTunerBanner(FrameLayout rootView) {
+    tunerBanner = new android.widget.TextView(this);
+    tunerBanner.setTextColor(Color.argb(255, 255, 255, 255));
+    tunerBanner.setTextSize(26);
+    tunerBanner.setGravity(Gravity.CENTER);
+    tunerBanner.setPadding(tunerDp(22), tunerDp(14), tunerDp(22), tunerDp(14));
+    GradientDrawable bg = new GradientDrawable();
+    bg.setColor(Color.argb(200, 0, 0, 0));
+    bg.setCornerRadius(tunerDp(8));
+    bg.setStroke(tunerDp(2), Color.argb(255, 255, 190, 60));
+    tunerBanner.setBackground(bg);
+    tunerBanner.setVisibility(View.GONE);
+
+    FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT);
+    lp.gravity = Gravity.CENTER;
+    rootView.addView(tunerBanner, lp);
+}
+
+/**
+ * Показать крупный баннер по центру экрана на durationMs.
+ * Нужен, чтобы момент старта замера был виден глазами (а не только в логе):
+ * если баннер появился на статичном экране загрузки — значит замер начался
+ * слишком рано и цифры недействительны.
+ */
+public void showTunerBanner(String text, long durationMs) {
+    runOnUiThread(() -> {
+        if (tunerBanner == null) return;
+        tunerBanner.setText(text);
+        tunerBanner.setVisibility(View.VISIBLE);
+        if (autoTunerHandler != null) {
+            autoTunerHandler.removeCallbacks(tunerBannerHide);
+            autoTunerHandler.postDelayed(tunerBannerHide, Math.max(500, durationMs));
+        }
+    });
 }
 
 
