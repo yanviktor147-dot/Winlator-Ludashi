@@ -1732,7 +1732,83 @@ public class AutoTuner {
         saveResults();
         updateStatus("готово", -1f);
         SessionState.phase = Phase.LAUNCHING;
-        handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+
+        // Пауза на остывание. Устройство греется: на Crysis3 после двух прогонов
+        // CPU был 99.6 °C, и все последующие результаты падали на ~35 % —
+        // сравнивать их с первыми нельзя. Ждём, пока температура спадёт.
+        long cooldownMs = cooldownDelayMs();
+        if (cooldownMs > 0) {
+            final long cd = cooldownMs;
+            XServerDisplayActivity actCd = asActivity();
+            if (actCd != null) {
+                actCd.showTunerBanner("⏸ Остывание " + (cd / 1000) + "с", cd);
+            }
+            Log.d(TAG, "Cooldown " + (cd / 1000) + "s before next run");
+            handler.postDelayed(this::applyCandidateAndLaunch, cd);
+        } else {
+            handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+        }
+    }
+
+    // =====================================================================
+    //  Остывание устройства между прогонами
+    // =====================================================================
+
+    /** Порог температуры CPU, выше которого ждём остывания. */
+    private static final float COOLDOWN_TEMP_C = 80f;
+    private static final long COOLDOWN_MAX_MS = 90000;
+    private static final long COOLDOWN_STEP_MS = 5000;
+
+    /**
+     * Сколько ждать перед следующим прогоном. Читаем температуру CPU из
+     * sysfs; если она выше порога — ждём, пока спадёт (но не дольше
+     * COOLDOWN_MAX_MS, чтобы сессия не зависла на больном устройстве).
+     */
+    private long cooldownDelayMs() {
+        float t = readMaxCpuTempC();
+        if (t <= 0f || t < COOLDOWN_TEMP_C) return 3000;
+        Log.d(TAG, "CPU " + t + "°C > " + COOLDOWN_TEMP_C + "°C — cooling down");
+        // Грубая оценка: ~2 с на каждый градус превышения, с потолком.
+        long est = (long) ((t - COOLDOWN_TEMP_C) * 2000f);
+        return Math.max(COOLDOWN_STEP_MS, Math.min(COOLDOWN_MAX_MS, est));
+    }
+
+    /** Максимальная температура CPU в °C из thermal_zone (0 = не прочиталось). */
+    private float readMaxCpuTempC() {
+        try {
+            File dir = new File("/sys/class/thermal");
+            File[] zones = dir.listFiles();
+            if (zones == null) return 0f;
+            float max = 0f;
+            for (File z : zones) {
+                if (!z.getName().startsWith("thermal_zone")) continue;
+                File type = new File(z, "type");
+                File temp = new File(z, "temp");
+                if (!type.isFile() || !temp.isFile()) continue;
+                String t = readShortFile(type);
+                // интересуют только CPU-зоны: cpu / soc / cluster / tsens
+                if (t == null) continue;
+                String low = t.toLowerCase(Locale.ROOT);
+                if (!(low.contains("cpu") || low.contains("soc") || low.contains("cluster")
+                        || low.contains("tsens") || low.contains("apc"))) continue;
+                String v = readShortFile(temp);
+                if (v == null) continue;
+                float c = Float.parseFloat(v.trim()) / 1000f;
+                if (c > max) max = c;
+            }
+            return max;
+        } catch (Throwable t) {
+            return 0f;
+        }
+    }
+
+    private static String readShortFile(File f) {
+        try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+            String line = r.readLine();
+            return line != null ? line.trim() : null;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     private void failCurrentRun(String reason) {
@@ -1804,6 +1880,20 @@ public class AutoTuner {
             return;
         }
 
+        // Если изменилась ровно одна ось, «комбинация» — это тот же самый кандидат,
+        // который уже прогонялся. Гнать его ещё два раза бессмысленно, а главное —
+        // он попадал в ту же группу медианы и портил лучший результат
+        // (Crysis3: 63.6 → медиана [63.6, 41.0, 42.4] = 42.4).
+        int changedAxes = 0;
+        for (Map.Entry<String, String> e : best.entrySet()) {
+            if (!e.getValue().equals(SessionState.baselineValues.get(e.getKey()))) changedAxes++;
+        }
+        if (changedAxes <= 1) {
+            Log.d(TAG, "Combination equals single-axis candidate — skipped (axes=" + changedAxes + ")");
+            combinationAdded = true;
+            return;
+        }
+
         combinationAdded = true;
         Candidate combined = new Candidate("combined", "Комбинация лидеров", best);
         SessionState.plan.add(combined);
@@ -1855,6 +1945,10 @@ public class AutoTuner {
         } else if (valuesKey(best.values).equals(valuesKey(baseline.values))) {
             verdict = String.format(Locale.US,
                     "Текущие настройки уже лучшие (%.1f FPS)", baseline.avgFps);
+            // ОБЯЗАТЕЛЬНЫЙ откат: последним в план применялся другой кандидат,
+            // и без этого вызова его значения оставались в ярлыке навсегда
+            // (проверено на Crysis3: fexcore=PERFORMANCE затёр INTERMEDIATE).
+            applyValues(baseline.values);
         } else {
             float gain = (best.avgFps - baseline.avgFps) / Math.max(1f, baseline.avgFps) * 100f;
             boolean worstOk = best.worstFps >= baseline.worstFps * (1f - MAX_WORST_DROP_PCT / 100f);
