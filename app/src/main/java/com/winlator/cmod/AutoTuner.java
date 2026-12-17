@@ -1446,6 +1446,8 @@ public class AutoTuner {
         // Поэтому дальше — как в прежнем конвейере: пауза на стабилизацию и
         // создание нагрузки (прыжки -> ходьба -> поворот), и только потом замер.
         Log.d(TAG, "Pixel scenario done — stabilization then load phases");
+        XServerDisplayActivity actOk = asActivity();
+        if (actOk != null) actOk.showTunerBanner("✔ Управление получено", 2500);
         startPostScenarioLoad();
     }
 
@@ -1610,6 +1612,14 @@ public class AutoTuner {
         measureStart = System.currentTimeMillis();
 
         if (frameRating != null) frameRating.startTunerDisplay();
+
+        // Крупный баннер по центру: видно глазами, что замер начался ИМЕННО сейчас.
+        // Если баннер появился на статичном экране загрузки — значит управление
+        // ещё не передано и цифры недействительны.
+        XServerDisplayActivity act0 = asActivity();
+        if (act0 != null) {
+            act0.showTunerBanner("▶ ЗАМЕР " + (scenario.measureMs / 1000) + "с", 4000);
+        }
 
         // Замер без движения бессмыслен: статичная картинка даёт «покойный» FPS,
         // одинаковый для всех кандидатов. Поэтому во время замера держим нагрузку:
