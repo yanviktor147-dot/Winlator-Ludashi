@@ -158,6 +158,8 @@ public class AutoTuner {
         public boolean failed;
         public String failReason;
         public boolean baseline;
+        /** Температура CPU на момент окончания замера (°C), 0 = нет данных. */
+        public float tempC;
 
         RunResult(String candidateId, String label, Map<String, String> values) {
             this.candidateId = candidateId;
@@ -192,6 +194,11 @@ public class AutoTuner {
         static String baselineCandidateId = "baseline";
         static long sessionStartMs = 0;
         static String gameKey = "unknown";
+        /**
+         * Температура CPU в начале первого замера — эталон для пауз между
+         * прогонами. 0 = ещё не снята.
+         */
+        static float refTempC = 0f;
 
         /** Экземпляр, который сейчас управляет сессией. Меняется после каждого recreate(). */
         static AutoTuner active = null;
@@ -405,6 +412,9 @@ public class AutoTuner {
         SessionState.index = 0;
         SessionState.sessionStartMs = System.currentTimeMillis();
         SessionState.gameKey = buildGameKey();
+        // Эталон температуры снимается заново в начале первого замера этой сессии.
+        SessionState.refTempC = 0f;
+        cooldownWaitStartMs = 0;
 
         scenario = Scenario.load(SessionState.gameKey);
 
@@ -845,7 +855,7 @@ public class AutoTuner {
         } else {
             Log.e(TAG, "context is not XServerDisplayActivity");
             failCurrentRun("нет доступа к Activity");
-            handler.postDelayed(this::applyCandidateAndLaunch, 2000);
+            startCooldownThenLaunch();
         }
     }
 
@@ -1243,7 +1253,7 @@ public class AutoTuner {
         if (title != null) {
             Log.e(TAG, "Launch aborted by window title: " + title);
             failCurrentRun("игра не запустилась: \"" + title + "\"");
-            handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+            startCooldownThenLaunch();
             return;
         }
 
@@ -1254,14 +1264,14 @@ public class AutoTuner {
             String seen = lastProcessDiag != null ? lastProcessDiag : "?";
             Log.e(TAG, "No game process for " + PROCESS_ABSENT_TIMEOUT_MS + "ms — only: " + seen);
             failCurrentRun("игра не запустилась: Wine не создал процесс игры (видит только: " + seen + ")");
-            handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+            startCooldownThenLaunch();
             return;
         }
         // 2б. игра стартовала, но процесс исчез — падение при загрузке
         if (processSawGame && processEmptyStreak >= PROCESS_EMPTY_POLLS_FATAL) {
             Log.e(TAG, "Game process disappeared — aborting run");
             failCurrentRun("процесс игры завершился во время загрузки");
-            handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+            startCooldownThenLaunch();
             return;
         }
         // 3. страховка: живой рендер так и не подтвердился, кадров нет.
@@ -1280,7 +1290,7 @@ public class AutoTuner {
                 && System.currentTimeMillis() - renderWaitStartMs > EARLY_ZERO_FPS_MS) {
             Log.e(TAG, "No frames for " + EARLY_ZERO_FPS_MS + "ms — aborting run");
             failCurrentRun("нет кадров " + (EARLY_ZERO_FPS_MS / 1000) + "с (игра не запустилась?)");
-            handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+            startCooldownThenLaunch();
         }
     }
     /**
@@ -1296,14 +1306,14 @@ public class AutoTuner {
         if (!SessionState.isRunning || runStarted) return;
         Log.e(TAG, "Launch timeout — game window never appeared");
         failCurrentRun("игра не запустилась");
-        handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+        startCooldownThenLaunch();
     }
     private void onRenderTimeout(int seq) {
         if (seq != runSeq || runFailed) return;
         if (!SessionState.isRunning || SessionState.phase != Phase.AWAIT_RENDER) return;
         Log.e(TAG, "Render timeout — no live FPS detected");
         failCurrentRun("нет живого рендера (HUD?)");
-        handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+        startCooldownThenLaunch();
     }
     private void pollForLiveRendering() {
         handler.postDelayed(() -> {
@@ -1438,7 +1448,7 @@ public class AutoTuner {
         if (!ok) {
             Log.w(TAG, "Pixel scenario failed: " + message);
             failCurrentRun("сценарий: " + message);
-            handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+            startCooldownThenLaunch();
             return;
         }
         // Сценарий довёл до игры, но замерять сразу нельзя: картинка статична
@@ -1483,7 +1493,7 @@ public class AutoTuner {
             } catch (Throwable t) {
                 Log.e(TAG, "Phase continuation failed", t);
                 failCurrentRun("сбой фазы: " + t);
-                handler.postDelayed(this::applyCandidateAndLaunch, 2000);
+                startCooldownThenLaunch();
             }
         };
 
@@ -1611,6 +1621,20 @@ public class AutoTuner {
         sumSqFps = 0;
         measureStart = System.currentTimeMillis();
 
+        // Эталон температуры: снимаем в начале ПЕРВОГО замера и потом
+        // требуем, чтобы перед каждым следующим прогоном CPU остыл обратно
+        // к этому уровню. Фиксированный порог (80 °C) неточен: если сессия
+        // началась на уже тёплом устройстве, она и должна идти на тёплом —
+        // сравнивать прогоны с разной температурой нельзя.
+        if (SessionState.index == 0 && SessionState.refTempC <= 0f) {
+            float t0 = readMaxCpuTempC();
+            if (t0 > 0f) {
+                SessionState.refTempC = t0;
+                Log.d(TAG, String.format(Locale.US,
+                        "Эталон температуры CPU: %.1f°C (начало первого замера)", t0));
+            }
+        }
+
         if (frameRating != null) frameRating.startTunerDisplay();
 
         // Крупный баннер по центру: видно глазами, что замер начался ИМЕННО сейчас.
@@ -1715,13 +1739,14 @@ public class AutoTuner {
             r.loadMs = renderWaitStartMs > 0 ? (renderWaitStartMs - launchStartMs) : -1;
         }
         r.baseline = SessionState.index == 0;
-
+        // Температура в конце замера — чтобы потом проверить, что все прогоны
+        // действительно шли при сопоставимом нагреве.
+        r.tempC = readMaxCpuTempC();
         if (frameRating != null) frameRating.finishTunerDisplay(r.avgFps);
-
         SessionState.results.add(r);
         Log.d(TAG, String.format(Locale.US,
-                "RESULT %s: avg=%.1f worst=%.1f sd=%.1f n=%d failed=%s %s",
-                r.label, r.avgFps, r.worstFps, r.stdev, r.samples, r.failed,
+                "RESULT %s: avg=%.1f worst=%.1f sd=%.1f n=%d temp=%.1f failed=%s %s",
+                r.label, r.avgFps, r.worstFps, r.stdev, r.samples, r.tempC, r.failed,
                 r.failReason != null ? r.failReason : ""));
 
         SessionState.index++;
@@ -1732,45 +1757,88 @@ public class AutoTuner {
         saveResults();
         updateStatus("готово", -1f);
         SessionState.phase = Phase.LAUNCHING;
-
         // Пауза на остывание. Устройство греется: на Crysis3 после двух прогонов
         // CPU был 99.6 °C, и все последующие результаты падали на ~35 % —
-        // сравнивать их с первыми нельзя. Ждём, пока температура спадёт.
-        long cooldownMs = cooldownDelayMs();
-        if (cooldownMs > 0) {
-            final long cd = cooldownMs;
-            XServerDisplayActivity actCd = asActivity();
-            if (actCd != null) {
-                actCd.showTunerBanner("⏸ Остывание " + (cd / 1000) + "с", cd);
-            }
-            Log.d(TAG, "Cooldown " + (cd / 1000) + "s before next run");
-            handler.postDelayed(this::applyCandidateAndLaunch, cd);
-        } else {
-            handler.postDelayed(this::applyCandidateAndLaunch, 3000);
-        }
+        // сравнивать их с первыми нельзя. Ждём, пока температура вернётся к той,
+        // что была в начале первого замера (эталон SessionState.refTempC).
+        startCooldownThenLaunch();
     }
 
     // =====================================================================
     //  Остывание устройства между прогонами
+    //
+    //  Эталон — температура CPU в начале ПЕРВОГО замера (SessionState.refTempC).
+    //  Перед каждым следующим прогоном ждём, пока температура не вернётся к
+    //  эталону (допуск COOLDOWN_TOLERANCE_C). Так прогоны сравниваются при
+    //  одинаковом тепловом состоянии, а не «кто раньше успел».
     // =====================================================================
-
-    /** Порог температуры CPU, выше которого ждём остывания. */
-    private static final float COOLDOWN_TEMP_C = 80f;
-    private static final long COOLDOWN_MAX_MS = 90000;
-    private static final long COOLDOWN_STEP_MS = 5000;
+    /** Допуск к эталону: в пределах этого считаем, что остыли. */
+    private static final float COOLDOWN_TOLERANCE_C = 2f;
+    /** Максимальное ожидание остывания, чтобы сессия не зависла. */
+    private static final long COOLDOWN_MAX_MS = 300000;
+    /** Шаг опроса температуры. */
+    private static final long COOLDOWN_POLL_MS = 5000;
 
     /**
-     * Сколько ждать перед следующим прогоном. Читаем температуру CPU из
-     * sysfs; если она выше порога — ждём, пока спадёт (но не дольше
-     * COOLDOWN_MAX_MS, чтобы сессия не зависла на больном устройстве).
+     * Ждём остывания до эталона, потом запускаем следующий кандидат.
+     * Температура опрашивается периодически — ждать «слепым» таймером
+     * бессмысленно: скорость остывания зависит от нагрузки и корпуса.
      */
-    private long cooldownDelayMs() {
-        float t = readMaxCpuTempC();
-        if (t <= 0f || t < COOLDOWN_TEMP_C) return 3000;
-        Log.d(TAG, "CPU " + t + "°C > " + COOLDOWN_TEMP_C + "°C — cooling down");
-        // Грубая оценка: ~2 с на каждый градус превышения, с потолком.
-        long est = (long) ((t - COOLDOWN_TEMP_C) * 2000f);
-        return Math.max(COOLDOWN_STEP_MS, Math.min(COOLDOWN_MAX_MS, est));
+    private void startCooldownThenLaunch() {
+        if (!SessionState.isRunning) return;
+        if (SessionState.index >= SessionState.plan.size()) {
+            applyCandidateAndLaunch();
+            return;
+        }
+        float ref = SessionState.refTempC;
+        float now = readMaxCpuTempC();
+        if (ref <= 0f || now <= 0f || now <= ref + COOLDOWN_TOLERANCE_C) {
+            // Эталона нет (термометр недоступен) либо уже остыли.
+            handler.postDelayed(this::applyCandidateAndLaunch, 3000);
+            return;
+        }
+        Log.d(TAG, String.format(Locale.US,
+                "Cooldown: CPU %.1f°C, эталон %.1f°C — ждём остывания", now, ref));
+        updateStatus(String.format(Locale.US, "остывание %.1f→%.1f°C", now, ref), -1f);
+        XServerDisplayActivity act = asActivity();
+        if (act != null) {
+            act.showTunerBanner(String.format(Locale.US,
+                    "⏸ Остывание: %.0f°C → %.0f°C", now, ref), 6000);
+        }
+        cooldownWaitStartMs = System.currentTimeMillis();
+        handler.postDelayed(this::cooldownTick, COOLDOWN_POLL_MS);
+    }
+
+    private static long cooldownWaitStartMs;
+
+    /** Периодическая проверка: остыло — запускаем, нет — ждём дальше. */
+    private void cooldownTick() {
+        if (!SessionState.isRunning) return;
+        float ref = SessionState.refTempC;
+        float now = readMaxCpuTempC();
+        long waited = cooldownWaitStartMs > 0
+                ? System.currentTimeMillis() - cooldownWaitStartMs : 0;
+        boolean cooled = ref <= 0f || now <= 0f || now <= ref + COOLDOWN_TOLERANCE_C;
+        if (cooled || waited >= COOLDOWN_MAX_MS) {
+            if (!cooled) {
+                Log.w(TAG, String.format(Locale.US,
+                        "Cooldown: не дождались (%.1f°C > эталона %.1f°C), продолжаем по таймауту",
+                        now, ref));
+            } else {
+                Log.d(TAG, String.format(Locale.US,
+                        "Cooldown: остыло до %.1f°C (эталон %.1f°C) за %dс",
+                        now, ref, waited / 1000));
+            }
+            cooldownWaitStartMs = 0;
+            XServerDisplayActivity act = asActivity();
+            if (act != null) act.showTunerBanner("▶ Старт следующего теста", 2500);
+            handler.postDelayed(this::applyCandidateAndLaunch, 1500);
+            return;
+        }
+        Log.d(TAG, String.format(Locale.US,
+                "Cooldown: %.1f°C (эталон %.1f°C), ждём %dс", now, ref, waited / 1000));
+        updateStatus(String.format(Locale.US, "остывание %.1f→%.1f°C", now, ref), -1f);
+        handler.postDelayed(this::cooldownTick, COOLDOWN_POLL_MS);
     }
 
     /** Максимальная температура CPU в °C из thermal_zone (0 = не прочиталось). */
@@ -1801,7 +1869,6 @@ public class AutoTuner {
             return 0f;
         }
     }
-
     private static String readShortFile(File f) {
         try (BufferedReader r = new BufferedReader(new FileReader(f))) {
             String line = r.readLine();
@@ -2046,6 +2113,7 @@ public class AutoTuner {
                 o.put("loadMs", r.loadMs);
                 o.put("failed", r.failed);
                 o.put("baseline", r.baseline);
+                o.put("tempC", r.tempC);
                 if (r.failReason != null) o.put("reason", r.failReason);
                 JSONObject v = new JSONObject();
                 for (Map.Entry<String, String> e : r.values.entrySet()) v.put(e.getKey(), e.getValue());
