@@ -703,7 +703,6 @@ public final class PixelScenario {
                     }
                     prev = px;
                     handler.postDelayed(this, 700);
-                    }
                 });
             }
         };
