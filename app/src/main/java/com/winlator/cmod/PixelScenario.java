@@ -862,6 +862,52 @@ public final class PixelScenario {
         final String tapKey = (s.key != null && !s.key.isEmpty())
                 ? s.key
                 : ("ask" + index);
+        // ПРОВЕРКА: если задан маркер экрана (zone+color), спрашиваем игрока
+        // ТОЛЬКО когда этот экран реально на экране. Без этого ask срабатывал
+        // на любом кадре (логотип NVIDIA, титульный экран, белый переход) —
+        // игрок видел «нажмите ПРОПУСТИТЬ» там, где этой кнопки нет.
+        if (s.zone != null && s.color != 0) {
+            final float[] mz = parseZone(s.zone);
+            final int mSeq = seq;
+            if (mz == null) { proceedWithAsk(s, tapKey); return; }
+            final long markDeadline = System.currentTimeMillis() + Math.max(3000L, s.timeoutMs / 2);
+            pollTask = new Runnable() {
+                @Override
+                public void run() {
+                    if (finished || mSeq != seq) return;
+                    if (!host.isSessionRunning()) { finish(false, "сессия остановлена"); return; }
+                    SurfaceView sv = host.getRenderSurface();
+                    Rect rect = toSurfaceRect(sv, mz[0], mz[1], mz[2], mz[3]);
+                    if (rect == null) { handler.postDelayed(this, 400); return; }
+                    ScreenSampler.sample(sv, rect, (px, w, h) -> {
+                        if (finished || mSeq != seq) return;
+                        int found = ScreenSampler.countNear(px, w, h, s.color, s.tol, 2);
+                        if (found >= s.min) {
+                            Log.d(TAG, "STEP " + index + " ask: маркер на месте (found="
+                                    + found + ") — спрашиваем игрока");
+                            proceedWithAsk(s, tapKey);
+                            return;
+                        }
+                        if (System.currentTimeMillis() > markDeadline) {
+                            // Экрана нет — нечего спрашивать, идём дальше.
+                            Log.d(TAG, "STEP " + index + " ask: экрана нет (found=" + found
+                                    + ") — ручной режим НЕ нужен, идём дальше");
+                            index++;
+                            nextStep();
+                            return;
+                        }
+                        handler.postDelayed(pollTask, 600);
+                    });
+                }
+            };
+            handler.post(pollTask);
+            return;
+        }
+        proceedWithAsk(s, tapKey);
+    }
+
+    /** Непосредственно ручной режим (после проверки маркера). */
+    private void proceedWithAsk(final Step s, final String tapKey) {
         // 1. Есть выученная координата — использовать её, не спрашивая.
         float[] learned = host.loadLearnedTap(tapKey);
         if (learned != null) {
