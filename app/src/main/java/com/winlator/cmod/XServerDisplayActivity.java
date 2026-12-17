@@ -1873,6 +1873,51 @@ public void showTunerBanner(String text, long durationMs) {
 }
 
 
+// --- AutoTuner: ручной режим — «нажмите на кнопку» ---
+private boolean manualTapMode = false;
+private String manualTapPromptText = null;
+/**
+ * AutoTuner не смог найти кнопку по цвету (диалог «видеокарта не
+ * соответствует», выбор прохождения, окно с Да/Нет и т.п.) — просим игрока
+ * показать её тапом. Как только он тапнет, координата уходит в PixelScenario
+ * и запоминается на будущее.
+ */
+public void setManualTapPrompt(String prompt) {
+    manualTapPromptText = prompt;
+    manualTapMode = true;
+    if (touchpadView != null) {
+        touchpadView.resetGameCursorSync();
+        touchpadView.setMacroRecorderListener((x, y) -> {
+            if (!manualTapMode) return;
+            manualTapMode = false;
+            manualTapPromptText = null;
+            if (touchpadView != null) touchpadView.setMacroRecorderListener(null);
+            if (autoTunerHandler != null) autoTunerHandler.removeCallbacks(tunerBannerHide);
+            if (tunerBanner != null) tunerBanner.setVisibility(View.GONE);
+            int sw = (xServer != null) ? xServer.screenInfo.width : 0;
+            int sh = (xServer != null) ? xServer.screenInfo.height : 0;
+            if (sw <= 0 || sh <= 0) return;
+            float nx = Math.max(0f, Math.min(1f, x / (float) sw));
+            float ny = Math.max(0f, Math.min(1f, y / (float) sh));
+            Log.d("AutoTuner", "Manual tap: " + x + "," + y + " -> " + nx + "," + ny);
+            AutoTuner.onManualTap(nx, ny);
+            Toast.makeText(XServerDisplayActivity.this,
+                    "✅ Запомнил: " + Math.round(nx * 100) + "%, " + Math.round(ny * 100) + "%",
+                    Toast.LENGTH_SHORT).show();
+        });
+    }
+    Log.d("AutoTuner", "Manual tap mode ON: " + prompt);
+    showTunerStatus("👆 Жду тап по кнопке: " + prompt, -1f);
+}
+/** Снять ручной режим (тап получен либо сессия остановлена). */
+public void clearManualTapPrompt() {
+    manualTapMode = false;
+    manualTapPromptText = null;
+    if (touchpadView != null) touchpadView.setMacroRecorderListener(null);
+    if (autoTunerHandler != null) autoTunerHandler.removeCallbacks(tunerBannerHide);
+    if (tunerBanner != null) tunerBanner.setVisibility(View.GONE);
+    Log.d("AutoTuner", "Manual tap mode OFF");
+}
 // --- AutoTuner: инфо-окно со статусом и прогресс-баром (перетаскиваемое) ---
 private android.widget.LinearLayout tunerStatusView;
 private android.widget.TextView tunerStatusText;
