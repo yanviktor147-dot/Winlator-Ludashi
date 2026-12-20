@@ -1,12 +1,20 @@
 > [!WARNING]
 > **Development Notice**
 >
-> The integrated AutoTuner v2 is an experimental and unfinished feature. Development of the integrated version has been put on hold. We are planning a standalone, universal auto-tuning application designed to support different Winlator versions and modifications. No release date has been announced.
+> AutoTuner v2 is experimental and unfinished. We have put development of the integrated version on hold.
+>
+> We concluded that building AutoTuner directly into Winlator is unsustainable in the long run. It ties the tool to a specific version of the emulator. Each time Winlator is updated, we have to check compatibility and may need to port the changes again for each supported fork.
+>
+> We have therefore decided to build a single, standalone app for automatic game configuration. Our goal is for it to work across different Winlator versions and forks without requiring a custom build of the emulator. No release date has been set.
 
 > [!WARNING]
 > **Информация о разработке**
 >
-> Встроенный AutoTuner v2 является экспериментальной и незавершённой функцией. Разработка встроенной версии приостановлена. В дальнейшем планируется создание самостоятельного универсального приложения для автоматической настройки игр с поддержкой различных версий и модификаций Winlator. Сроки выхода пока не определены.
+> AutoTuner v2 — экспериментальная функция, которая пока не готова к использованию. Мы приостановили разработку встроенной версии.
+>
+> Мы пришли к выводу, что встраивать автонастройщик в Winlator — тупиковый путь. Такой подход привязывает его к конкретной версии эмулятора. После каждого обновления Winlator приходится заново проверять совместимость, а иногда и переносить изменения в каждую поддерживаемую модификацию.
+>
+> Поэтому мы решили создать одно универсальное приложение для автоматической настройки игр. Наша цель — чтобы оно работало с разными версиями и модификациями Winlator и не требовало специальной сборки эмулятора. Сроки выхода пока не определены.
 
 
 
