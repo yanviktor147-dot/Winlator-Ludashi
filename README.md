@@ -1,4 +1,11 @@
 > [!WARNING]
+> **Winlator Ludashi 5.0 is still in development.**
+>
+> **Automatic game configuration does not work yet.** We have withdrawn the previous builds because they were intended for testing only. Please do not install them or share them as finished releases.
+>
+> Once we have tested and verified this feature, we will post an update on the [Releases page](https://github.com/yanviktor147-dot/Winlator-Ludashi/releases).
+
+> [!WARNING]
 > **Winlator Ludashi 5.0 ещё в разработке.**
 >
 > Автонастройка игр пока не работает. Ранее опубликованные сборки предназначались для тестирования и сняты с публикации. Пожалуйста, не устанавливайте их и не распространяйте как готовую версию.
