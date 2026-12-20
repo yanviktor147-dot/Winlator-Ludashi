@@ -1,16 +1,12 @@
 > [!WARNING]
-> **Winlator Ludashi 5.0 is still in development.**
+> **Development Notice**
 >
-> **Automatic game configuration does not work yet.** We have withdrawn the previous builds because they were intended for testing only. Please do not install them or share them as finished releases.
->
-> Once we have tested and verified this feature, we will post an update on the [Releases page](https://github.com/yanviktor147-dot/Winlator-Ludashi/releases).
+> The integrated AutoTuner v2 is an experimental and unfinished feature. Development of the integrated version has been put on hold. We are planning a standalone, universal auto-tuning application designed to support different Winlator versions and modifications. No release date has been announced.
 
 > [!WARNING]
-> **Winlator Ludashi 5.0 ещё в разработке.**
+> **Информация о разработке**
 >
-> Автонастройка игр пока не работает. Ранее опубликованные сборки предназначались для тестирования и сняты с публикации. Пожалуйста, не устанавливайте их и не распространяйте как готовую версию.
->
-> Когда автонастройка пройдёт проверку, мы сообщим об этом в разделе [Releases](https://github.com/yanviktor147-dot/Winlator-Ludashi/releases).
+> Встроенный AutoTuner v2 является экспериментальной и незавершённой функцией. Разработка встроенной версии приостановлена. В дальнейшем планируется создание самостоятельного универсального приложения для автоматической настройки игр с поддержкой различных версий и модификаций Winlator. Сроки выхода пока не определены.
 
 
 
